@@ -73,6 +73,40 @@ db.exec(
 const WAITING_ROOM_TTL_MS = 24 * 60 * 60 * 1000;
 const STALE_ROOM_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
+const runOnlineRoomCleanup = db.transaction(
+  (waitingCutoff: string, staleCutoff: string) => {
+    // Delete child online_chat rows explicitly so legacy DBs created without ON DELETE CASCADE succeed
+    db.prepare(
+      `DELETE FROM online_chat WHERE room_id IN (
+        SELECT id FROM online_rooms WHERE status = 'waiting' AND updated_at < ?
+      )`,
+    ).run(waitingCutoff);
+
+    const waitingResult = db
+      .prepare(
+        `DELETE FROM online_rooms WHERE status = 'waiting' AND updated_at < ?`,
+      )
+      .run(waitingCutoff);
+
+    db.prepare(
+      `DELETE FROM online_chat WHERE room_id IN (
+        SELECT id FROM online_rooms WHERE status != 'waiting' AND updated_at < ?
+      )`,
+    ).run(staleCutoff);
+
+    const staleResult = db
+      .prepare(
+        `DELETE FROM online_rooms WHERE status != 'waiting' AND updated_at < ?`,
+      )
+      .run(staleCutoff);
+
+    return {
+      deletedWaiting: waitingResult.changes,
+      deletedStale: staleResult.changes,
+    };
+  },
+);
+
 /** Delete abandoned waiting rooms (>24h) and old finished/stale rooms (>30d). */
 export function cleanupOldOnlineRooms(nowMs = Date.now()): {
   deletedWaiting: number;
@@ -80,23 +114,7 @@ export function cleanupOldOnlineRooms(nowMs = Date.now()): {
 } {
   const waitingCutoff = new Date(nowMs - WAITING_ROOM_TTL_MS).toISOString();
   const staleCutoff = new Date(nowMs - STALE_ROOM_TTL_MS).toISOString();
-
-  const waitingResult = db
-    .prepare(
-      `DELETE FROM online_rooms WHERE status = 'waiting' AND updated_at < ?`,
-    )
-    .run(waitingCutoff);
-
-  const staleResult = db
-    .prepare(
-      `DELETE FROM online_rooms WHERE status != 'waiting' AND updated_at < ?`,
-    )
-    .run(staleCutoff);
-
-  return {
-    deletedWaiting: waitingResult.changes,
-    deletedStale: staleResult.changes,
-  };
+  return runOnlineRoomCleanup(waitingCutoff, staleCutoff);
 }
 
 console.log("Connected to the SQLite database at", dbPath);

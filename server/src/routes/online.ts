@@ -1,7 +1,7 @@
 import { Router, Request, Response } from "express";
 // Use built-in crypto.randomUUID to avoid ESM-only uuid dependency in CommonJS
 import { randomUUID as uuidv4 } from "crypto";
-import rateLimit from "express-rate-limit";
+import { rateLimit } from "express-rate-limit";
 import db from "../db";
 import { isValidHandicap } from "../lib/goLogic";
 import {
@@ -165,9 +165,20 @@ router.delete(
         return res.status(403).json({ error: "Forbidden" });
       }
 
-      const result = db
-        .prepare(`DELETE FROM online_rooms WHERE id = ? AND status = 'waiting'`)
-        .run(req.params.id);
+      // Delete child chat rows inside a transaction for compatibility with legacy non-cascading schemas
+      const deleteWaitingRoom = db.transaction((roomId: string) => {
+        db.prepare(
+          `DELETE FROM online_chat WHERE room_id = ? AND EXISTS (
+            SELECT 1 FROM online_rooms WHERE id = ? AND status = 'waiting'
+          )`,
+        ).run(roomId, roomId);
+        return db
+          .prepare(
+            `DELETE FROM online_rooms WHERE id = ? AND status = 'waiting'`,
+          )
+          .run(roomId);
+      });
+      const result = deleteWaitingRoom(req.params.id);
 
       if (result.changes === 0) {
         return res

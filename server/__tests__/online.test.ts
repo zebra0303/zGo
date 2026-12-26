@@ -8,7 +8,7 @@ import {
   handleOnlineConnection,
 } from "../src/ws/onlineHandler";
 import { signRoomToken } from "../src/middleware/auth";
-import db from "../src/db";
+import db, { cleanupOldOnlineRooms } from "../src/db";
 
 class MockWebSocket extends EventEmitter {
   readyState = 1; // WebSocket.OPEN
@@ -172,5 +172,52 @@ describe("online undo helpers & WS onlineHandler guards", () => {
 
     hostWs.close();
     guestWs.close();
+  });
+
+  it("cleans up expired waiting and stale rooms along with child online_chat rows", () => {
+    const oldWaitingTs = new Date(
+      Date.now() - 25 * 60 * 60 * 1000,
+    ).toISOString();
+    const oldFinishedTs = new Date(
+      Date.now() - 31 * 24 * 60 * 60 * 1000,
+    ).toISOString();
+    const freshTs = new Date().toISOString();
+
+    db.prepare(
+      `INSERT INTO online_rooms (id, status, board_size, handicap, host_nickname, host_character, host_color, created_at, updated_at)
+       VALUES (?, 'waiting', 19, 0, 'H1', 'fox', 'BLACK', ?, ?)`,
+    ).run("old-waiting", oldWaitingTs, oldWaitingTs);
+    db.prepare(
+      `INSERT INTO online_rooms (id, status, board_size, handicap, host_nickname, host_character, host_color, created_at, updated_at)
+       VALUES (?, 'finished', 19, 0, 'H2', 'fox', 'BLACK', ?, ?)`,
+    ).run("old-finished", oldFinishedTs, oldFinishedTs);
+    db.prepare(
+      `INSERT INTO online_rooms (id, status, board_size, handicap, host_nickname, host_character, host_color, created_at, updated_at)
+       VALUES (?, 'playing', 19, 0, 'H3', 'fox', 'BLACK', ?, ?)`,
+    ).run("active-room", freshTs, freshTs);
+
+    // Attach chat messages to both expired rooms and the active room
+    db.prepare(
+      `INSERT INTO online_chat (room_id, sender, message, created_at) VALUES (?, 'host', 'hi', ?)`,
+    ).run("old-waiting", oldWaitingTs);
+    db.prepare(
+      `INSERT INTO online_chat (room_id, sender, message, created_at) VALUES (?, 'host', 'gg', ?)`,
+    ).run("old-finished", oldFinishedTs);
+    db.prepare(
+      `INSERT INTO online_chat (room_id, sender, message, created_at) VALUES (?, 'host', 'live', ?)`,
+    ).run("active-room", freshTs);
+
+    const res = cleanupOldOnlineRooms();
+    expect(res).toEqual({ deletedWaiting: 1, deletedStale: 1 });
+
+    const remainingRooms = db.prepare("SELECT id FROM online_rooms").all() as {
+      id: string;
+    }[];
+    expect(remainingRooms.map((r) => r.id)).toEqual(["active-room"]);
+
+    const remainingChats = db
+      .prepare("SELECT room_id FROM online_chat")
+      .all() as { room_id: string }[];
+    expect(remainingChats.map((c) => c.room_id)).toEqual(["active-room"]);
   });
 });
