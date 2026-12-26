@@ -75,6 +75,7 @@ const CreateRoomForm = () => {
         <input
           id="online-create-nickname"
           type="text"
+          autoComplete="nickname"
           value={nickname}
           onChange={(e) => setNickname(e.target.value)}
           placeholder={t("online.nicknamePlaceholder", {
@@ -88,9 +89,9 @@ const CreateRoomForm = () => {
 
       {/* Character */}
       <div>
-        <label className="block text-sm font-bold text-gray-700 dark:text-gray-300 mb-1.5">
+        <span className="block text-sm font-bold text-gray-700 dark:text-gray-300 mb-1.5">
           {t("online.character", { defaultValue: "Character" })}
-        </label>
+        </span>
         <CharacterSelector selected={character} onSelect={setCharacter} />
       </div>
 

@@ -99,3 +99,23 @@ export function sendTo(ws: WebSocket, message: object): void {
     ws.send(JSON.stringify(message));
   }
 }
+
+/** Close both sockets in a room after explicit leave so connections cannot linger. */
+export function closeRoomConnections(
+  roomId: string,
+  code = 4002,
+  reason = "Room closed",
+): void {
+  const room = rooms.get(roomId);
+  if (!room) return;
+  const sockets = [room.host, room.guest];
+  for (const socket of sockets) {
+    if (
+      socket &&
+      (socket.readyState === WebSocket.OPEN ||
+        socket.readyState === WebSocket.CONNECTING)
+    ) {
+      socket.close(code, reason);
+    }
+  }
+}

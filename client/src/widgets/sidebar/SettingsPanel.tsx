@@ -79,7 +79,9 @@ const SettingsPanel = ({ onResetSaveStatus }: SettingsPanelProps) => {
       <div
         className={`flex items-center justify-between text-sm pt-1 ${dividerClass}`}
       >
-        <span className={labelClass}>{t("mode")}</span>
+        <label htmlFor="setting-mode" className={labelClass}>
+          {t("mode")}
+        </label>
         {/* Constrain Select wrapper width so the chevron aligns inside the control */}
         <div className="w-28 shrink-0">
           <Select
@@ -100,7 +102,9 @@ const SettingsPanel = ({ onResetSaveStatus }: SettingsPanelProps) => {
       <div
         className={`flex items-center justify-between text-sm pt-1 ${dividerClass}`}
       >
-        <span className={labelClass}>{t("boardSize")}</span>
+        <label htmlFor="setting-board-size" className={labelClass}>
+          {t("boardSize")}
+        </label>
         <div className="w-28 shrink-0">
           <Select
             id="setting-board-size"
@@ -139,7 +143,9 @@ const SettingsPanel = ({ onResetSaveStatus }: SettingsPanelProps) => {
       <div
         className={`flex items-center justify-between text-sm pt-1 ${dividerClass}`}
       >
-        <span className={labelClass}>{t("handicap")}</span>
+        <label htmlFor="setting-handicap" className={labelClass}>
+          {t("handicap")}
+        </label>
         <div className="w-28 shrink-0">
           <Select
             id="setting-handicap"
@@ -168,7 +174,9 @@ const SettingsPanel = ({ onResetSaveStatus }: SettingsPanelProps) => {
       {gameMode === "PvAI" && (
         <div className={`space-y-3 pt-1 ${dividerClass}`}>
           <div className="flex items-center justify-between text-sm">
-            <span className={labelClass}>{t("myStone")}</span>
+            <label htmlFor="setting-player-color" className={labelClass}>
+              {t("myStone")}
+            </label>
             <div className="w-28 shrink-0">
               <Select
                 id="setting-player-color"
@@ -188,12 +196,16 @@ const SettingsPanel = ({ onResetSaveStatus }: SettingsPanelProps) => {
           </div>
           <div className="space-y-1">
             <div className="flex justify-between text-[10px]">
-              <span className="text-gray-600 dark:text-gray-400">
+              <label
+                htmlFor="setting-ai-difficulty"
+                className="text-gray-600 dark:text-gray-400"
+              >
                 {t("aiDifficulty")}
-              </span>
+              </label>
               <span className="font-bold text-accent">Lv. {aiDifficulty}</span>
             </div>
             <input
+              id="setting-ai-difficulty"
               type="range"
               min="1"
               max="10"
@@ -209,14 +221,18 @@ const SettingsPanel = ({ onResetSaveStatus }: SettingsPanelProps) => {
 
       <div className={`space-y-1 pt-1 ${dividerClass}`}>
         <div className="flex justify-between text-[10px]">
-          <span className="text-gray-600 dark:text-gray-400">
+          <label
+            htmlFor="setting-board-scale"
+            className="text-gray-600 dark:text-gray-400"
+          >
             {t("boardZoom")}
-          </span>
+          </label>
           <span className="font-bold text-accent">
             {Math.round(boardScale * 100)}%
           </span>
         </div>
         <input
+          id="setting-board-scale"
           type="range"
           min="0.5"
           max="1.5"
@@ -242,14 +258,18 @@ const SettingsPanel = ({ onResetSaveStatus }: SettingsPanelProps) => {
       {soundEnabled && (
         <div className={`space-y-1 pt-1 ${dividerClass} mt-1`}>
           <div className="flex justify-between text-[10px]">
-            <span className="text-gray-600 dark:text-gray-400">
+            <label
+              htmlFor="setting-sound-volume"
+              className="text-gray-600 dark:text-gray-400"
+            >
               {t("volume", { defaultValue: "Volume" })}
-            </span>
+            </label>
             <span className="font-bold text-accent">
               {Math.round(soundVolume * 100)}%
             </span>
           </div>
           <input
+            id="setting-sound-volume"
             type="range"
             min="0"
             max="1"
@@ -259,7 +279,6 @@ const SettingsPanel = ({ onResetSaveStatus }: SettingsPanelProps) => {
               setGameConfig({ soundVolume: parseFloat(e.target.value) })
             }
             className="w-full accent-[var(--primary)] h-1"
-            aria-label={t("volume", { defaultValue: "Volume" })}
           />
         </div>
       )}
@@ -279,12 +298,16 @@ const SettingsPanel = ({ onResetSaveStatus }: SettingsPanelProps) => {
       {isTeacherMode && (
         <div className={`space-y-1 pt-1 ${dividerClass} mt-1`}>
           <div className="flex justify-between text-[10px]">
-            <span className="text-gray-600 dark:text-gray-400">
+            <label
+              htmlFor="setting-teacher-visits"
+              className="text-gray-600 dark:text-gray-400"
+            >
               {t("teacherLevel")}
-            </span>
+            </label>
             <span className="font-bold text-accent">{teacherVisits}</span>
           </div>
           <input
+            id="setting-teacher-visits"
             type="range"
             min="100"
             max="1000"

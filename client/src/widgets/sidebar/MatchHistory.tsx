@@ -222,7 +222,8 @@ const MatchHistory = ({
                 );
               }}
               className="ml-3 p-1.5 text-gray-400 dark:text-gray-500 hover:text-red-500 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-lg transition-colors"
-              title="삭제"
+              title={t("delete")}
+              aria-label={t("delete")}
             >
               <svg
                 xmlns="http://www.w3.org/2000/svg"

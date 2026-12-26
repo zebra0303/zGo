@@ -101,5 +101,39 @@ describe("boardUtils", () => {
       const path = getPathToNode(root, "child2");
       expect(path).toEqual([root, child1, child2]);
     });
+
+    it("getPathToNode should walk deep parent chains in O(N) time", () => {
+      const deepRoot: HistoryNode = {
+        id: "root",
+        x: null,
+        y: null,
+        color: null,
+        board: [],
+        capturedByBlack: 0,
+        capturedByWhite: 0,
+        winRate: 50,
+        children: [],
+        parent: null,
+        moveIndex: 0,
+      };
+      let prev = deepRoot;
+      for (let i = 1; i <= 300; i++) {
+        const next: HistoryNode = {
+          ...deepRoot,
+          id: `node-${i}`,
+          parent: prev,
+          moveIndex: i,
+          children: [],
+        };
+        prev.children.push(next);
+        prev = next;
+      }
+
+      const path = getPathToNode(deepRoot, "node-300");
+      expect(path).not.toBeNull();
+      expect(path).toHaveLength(301);
+      expect(path![0].id).toBe("root");
+      expect(path![300].id).toBe("node-300");
+    });
   });
 });

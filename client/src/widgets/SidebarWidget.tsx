@@ -102,8 +102,8 @@ const SidebarWidget = () => {
   }, [currentNode.id, isGameOver, isReviewMode, setGameResultText]);
 
   const handleSaveMatch = useCallback(() => {
-    let winnerColor: "BLACK" | "WHITE" =
-      winner === "DRAW" || !winner ? "BLACK" : winner;
+    // Preserve "DRAW" explicitly instead of overwriting draws as BLACK wins
+    let winnerColor: "BLACK" | "WHITE" | "DRAW" = winner ?? "BLACK";
 
     if (!winner && gameResultText) {
       const blackName = t("black");
@@ -116,7 +116,9 @@ const SidebarWidget = () => {
         gameResultText.startsWith(blackName) &&
         !gameResultText.includes(t("resign"));
 
-      if (gameResultText === resignBlackWin || scoreBlackWin) {
+      if (gameResultText === t("draw") || gameResultText === "Draw") {
+        winnerColor = "DRAW";
+      } else if (gameResultText === resignBlackWin || scoreBlackWin) {
         winnerColor = "BLACK";
       } else {
         winnerColor = "WHITE";
@@ -188,20 +190,30 @@ const SidebarWidget = () => {
         </p>
       </div>
 
-      <div className="flex bg-gray-100 dark:bg-gray-800 p-1 rounded-lg mb-6 shrink-0">
+      <div
+        role="tablist"
+        aria-label="Sidebar tabs"
+        className="flex bg-gray-100 dark:bg-gray-800 p-1 rounded-lg mb-6 shrink-0"
+      >
         <button
+          role="tab"
+          aria-selected={activeTab === "game"}
           onClick={() => setActiveTab("game")}
           className={`flex-1 py-1.5 text-sm font-bold rounded-md transition-all ${activeTab === "game" ? "bg-white dark:bg-gray-700 text-accent shadow-sm" : "text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-300"}`}
         >
           {t("tabGame")}
         </button>
         <button
+          role="tab"
+          aria-selected={activeTab === "history"}
           onClick={() => setActiveTab("history")}
           className={`flex-1 py-1.5 text-sm font-bold rounded-md transition-all ${activeTab === "history" ? "bg-white dark:bg-gray-700 text-accent shadow-sm" : "text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-300"}`}
         >
           {t("tabHistory")}
         </button>
         <button
+          role="tab"
+          aria-selected={activeTab === "admin"}
           onClick={() => setActiveTab("admin")}
           className={`flex-1 py-1.5 text-sm font-bold rounded-md transition-all ${activeTab === "admin" ? "bg-white dark:bg-gray-700 text-accent shadow-sm" : "text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-300"}`}
         >
@@ -245,7 +257,7 @@ const SidebarWidget = () => {
           <Suspense
             fallback={
               <div className="flex-1 flex items-center justify-center text-gray-400 animate-pulse">
-                Loading...
+                {t("loading")}
               </div>
             }
           >

@@ -52,6 +52,7 @@ const AdminPanel = ({ onLogout }: AdminPanelProps) => {
   const [aiMoveDelay, setAiMoveDelay] = useState(0);
   const [isSaving, setIsSaving] = useState(false);
   const [saveMessage, setSaveMessage] = useState("");
+  const [saveError, setSaveError] = useState(false);
 
   // Update local state when store values change (on mount or if updated elsewhere)
   useEffect(() => {
@@ -120,6 +121,7 @@ const AdminPanel = ({ onLogout }: AdminPanelProps) => {
     if (isSaving) return;
     setIsSaving(true);
     setSaveMessage("");
+    setSaveError(false);
 
     try {
       const res = await fetchWithAuth(`${API_BASE_URL}/settings/config`, {
@@ -147,14 +149,21 @@ const AdminPanel = ({ onLogout }: AdminPanelProps) => {
           fontFamily: localFontFamily,
         });
 
-        if (isMounted.current) setSaveMessage(t("admin.saved"));
+        if (isMounted.current) {
+          setSaveError(false);
+          setSaveMessage(t("admin.saved"));
+        }
       } else {
         const data = await res.json();
-        if (isMounted.current) setSaveMessage(data.error || "Save failed");
+        if (isMounted.current) {
+          setSaveError(true);
+          setSaveMessage(data.error || "Save failed");
+        }
       }
     } catch (e: unknown) {
       if (isMounted.current) {
         const maskedErr = createMaskedError(e, "Save failed");
+        setSaveError(true);
         setSaveMessage(maskedErr.message);
       }
     } finally {
@@ -177,9 +186,9 @@ const AdminPanel = ({ onLogout }: AdminPanelProps) => {
       setPasswordError(true);
       return;
     }
-    if (newPassword.length < 4) {
+    if (newPassword.length < 8) {
       setPasswordMessage(
-        t("admin.passwordMinLength", "Password must be at least 4 characters."),
+        t("admin.passwordMinLength", "Password must be at least 8 characters."),
       );
       setPasswordError(true);
       return;
@@ -244,8 +253,11 @@ const AdminPanel = ({ onLogout }: AdminPanelProps) => {
 
       {/* Language */}
       <div className="flex items-center justify-between text-sm">
-        <span className={labelClass}>{t("admin.langTitle")}</span>
+        <label htmlFor="admin-language" className={labelClass}>
+          {t("admin.langTitle")}
+        </label>
         <select
+          id="admin-language"
           value={localLanguage}
           onChange={(e) => setLocalLanguage(e.target.value as "ko" | "en")}
           className={selectClass}
@@ -257,8 +269,11 @@ const AdminPanel = ({ onLogout }: AdminPanelProps) => {
 
       {/* Theme */}
       <div className="flex items-center justify-between text-sm pt-1 border-t border-gray-50 dark:border-gray-700">
-        <span className={labelClass}>{t("admin.themeTitle")}</span>
+        <label htmlFor="admin-theme" className={labelClass}>
+          {t("admin.themeTitle")}
+        </label>
         <select
+          id="admin-theme"
           value={localTheme}
           onChange={(e) => setLocalTheme(e.target.value as "light" | "dark")}
           className={selectClass}
@@ -270,9 +285,12 @@ const AdminPanel = ({ onLogout }: AdminPanelProps) => {
 
       {/* Primary Color */}
       <div className="flex items-center justify-between text-sm pt-1 border-t border-gray-50 dark:border-gray-700">
-        <span className={labelClass}>{t("admin.colorTitle")}</span>
+        <label htmlFor="admin-primary-color" className={labelClass}>
+          {t("admin.colorTitle")}
+        </label>
         <div className="flex items-center gap-2">
           <input
+            id="admin-primary-color"
             type="color"
             value={localPrimaryColor}
             onChange={(e) => setLocalPrimaryColor(e.target.value)}
@@ -286,8 +304,11 @@ const AdminPanel = ({ onLogout }: AdminPanelProps) => {
 
       {/* Font */}
       <div className="flex items-center justify-between text-sm pt-1 border-t border-gray-50 dark:border-gray-700">
-        <span className={labelClass}>{t("admin.fontTitle")}</span>
+        <label htmlFor="admin-font-family" className={labelClass}>
+          {t("admin.fontTitle")}
+        </label>
         <select
+          id="admin-font-family"
           value={localFontFamily}
           onChange={(e) => setLocalFontFamily(e.target.value)}
           className={`${selectClass} max-w-[140px]`}
@@ -311,15 +332,18 @@ const AdminPanel = ({ onLogout }: AdminPanelProps) => {
         {/* Visits Multiplier */}
         <div className="space-y-1">
           <div className="flex justify-between text-[10px]">
-            <span className={labelClass}>{t("admin.visitsMultiplier")}</span>
+            <label htmlFor="admin-visits-multiplier" className={labelClass}>
+              {t("admin.visitsMultiplier")}
+            </label>
             <span className="font-bold text-accent">
               {Math.round(visitsMultiplier * 100)}%
             </span>
           </div>
           <input
+            id="admin-visits-multiplier"
             type="range"
             min="0.1"
-            max="10.0"
+            max="5.0"
             step="0.1"
             value={visitsMultiplier}
             onChange={(e) => setVisitsMultiplier(parseFloat(e.target.value))}
@@ -330,21 +354,29 @@ const AdminPanel = ({ onLogout }: AdminPanelProps) => {
         {/* Temperature Multiplier */}
         <div className="space-y-1">
           <div className="flex justify-between text-[10px]">
-            <span className={labelClass}>{t("admin.tempMultiplier")}</span>
+            <label htmlFor="admin-temp-multiplier" className={labelClass}>
+              {t("admin.tempMultiplier")}
+            </label>
             <span className="font-bold text-accent">
               Level {tempSliderValue.toFixed(1)} ({tempMultiplier.toFixed(2)}x)
             </span>
           </div>
           <input
+            id="admin-temp-multiplier"
             type="range"
-            min="0"
+            min="0.7"
             max="5.0"
             step="0.1"
             value={tempSliderValue}
             onChange={(e) => {
               const val = parseFloat(e.target.value);
               setTempSliderValue(val);
-              setTempMultiplier(parseFloat(((val * val) / 5.0).toFixed(2)));
+              // Clamp to server validation range [0.1, 5.0]
+              const clamped = Math.max(
+                0.1,
+                Math.min(5.0, parseFloat(((val * val) / 5.0).toFixed(2))),
+              );
+              setTempMultiplier(clamped);
             }}
             className="w-full accent-[var(--primary)] h-1"
           />
@@ -353,7 +385,9 @@ const AdminPanel = ({ onLogout }: AdminPanelProps) => {
         {/* AI Move Delay */}
         <div className="space-y-1">
           <div className="flex justify-between text-[10px]">
-            <span className={labelClass}>{t("admin.aiMoveDelay")}</span>
+            <label htmlFor="admin-ai-move-delay" className={labelClass}>
+              {t("admin.aiMoveDelay")}
+            </label>
             <span className="font-bold text-accent">
               {t("admin.aiMoveDelayValue", {
                 ms: aiMoveDelay,
@@ -362,6 +396,7 @@ const AdminPanel = ({ onLogout }: AdminPanelProps) => {
             </span>
           </div>
           <input
+            id="admin-ai-move-delay"
             type="range"
             min="0"
             max="5000"
@@ -383,7 +418,14 @@ const AdminPanel = ({ onLogout }: AdminPanelProps) => {
           {isSaving ? "..." : t("admin.saveSettings")}
         </button>
         {saveMessage && (
-          <p className="text-xs text-center mt-1 text-green-600 dark:text-green-400">
+          <p
+            role={saveError ? "alert" : "status"}
+            className={`text-xs text-center mt-1 ${
+              saveError
+                ? "text-red-500 dark:text-red-400"
+                : "text-green-600 dark:text-green-400"
+            }`}
+          >
             {saveMessage}
           </p>
         )}
@@ -395,21 +437,30 @@ const AdminPanel = ({ onLogout }: AdminPanelProps) => {
           {t("admin.changePassword")}
         </h3>
         <input
+          id="admin-current-password"
           type="password"
+          autoComplete="current-password"
+          aria-label={t("admin.currentPassword")}
           placeholder={t("admin.currentPassword")}
           value={currentPassword}
           onChange={(e) => setCurrentPassword(e.target.value)}
           className={inputClass}
         />
         <input
+          id="admin-new-password"
           type="password"
+          autoComplete="new-password"
+          aria-label={t("admin.newPassword")}
           placeholder={t("admin.newPassword")}
           value={newPassword}
           onChange={(e) => setNewPassword(e.target.value)}
           className={inputClass}
         />
         <input
+          id="admin-confirm-password"
           type="password"
+          autoComplete="new-password"
+          aria-label={t("admin.confirmPassword")}
           placeholder={t("admin.confirmPassword")}
           value={confirmPassword}
           onChange={(e) => setConfirmPassword(e.target.value)}
@@ -417,6 +468,7 @@ const AdminPanel = ({ onLogout }: AdminPanelProps) => {
         />
         {passwordMessage && (
           <p
+            role={passwordError ? "alert" : "status"}
             className={`text-xs ${
               passwordError
                 ? "text-red-500 dark:text-red-400"

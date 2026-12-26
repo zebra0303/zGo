@@ -63,11 +63,16 @@ const JoinRoomForm = ({
   return (
     <form onSubmit={handleSubmit} className="space-y-5">
       <div>
-        <label className="block text-sm font-bold text-gray-700 dark:text-gray-300 mb-1.5">
+        <label
+          htmlFor="online-join-nickname"
+          className="block text-sm font-bold text-gray-700 dark:text-gray-300 mb-1.5"
+        >
           {t("online.nickname", { defaultValue: "Nickname" })}
         </label>
         <input
+          id="online-join-nickname"
           type="text"
+          autoComplete="nickname"
           value={nickname}
           onChange={(e) => setNickname(e.target.value)}
           placeholder={t("online.nicknamePlaceholder", {
@@ -80,9 +85,9 @@ const JoinRoomForm = ({
       </div>
 
       <div>
-        <label className="block text-sm font-bold text-gray-700 dark:text-gray-300 mb-1.5">
+        <span className="block text-sm font-bold text-gray-700 dark:text-gray-300 mb-1.5">
           {t("online.character", { defaultValue: "Character" })}
-        </label>
+        </span>
         <CharacterSelector
           selected={character}
           onSelect={setCharacter}
@@ -91,7 +96,9 @@ const JoinRoomForm = ({
       </div>
 
       {error && (
-        <p className="text-sm text-red-500 dark:text-red-400">{error}</p>
+        <p role="alert" className="text-sm text-red-500 dark:text-red-400">
+          {error}
+        </p>
       )}
 
       <button

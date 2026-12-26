@@ -1,8 +1,9 @@
 import { Router, Request, Response } from "express";
-// Use built-in crypto.randomUUID to avoid ESM-only uuid v13 require() failure in CommonJS
+// Use built-in crypto.randomUUID to avoid ESM-only uuid dependency in CommonJS
 import { randomUUID as uuidv4 } from "crypto";
 import rateLimit from "express-rate-limit";
 import db from "../db";
+import { isValidHandicap } from "../lib/goLogic";
 import {
   requireAdmin,
   signRoomToken,
@@ -20,6 +21,15 @@ const roomActionLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: "Too many room requests, please try again later." },
+});
+
+// Rate-limit room polling/lookup to prevent enumeration or DB load spikes
+const roomReadLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Too many room lookup requests, please slow down." },
 });
 
 interface RoomRow {
@@ -70,7 +80,7 @@ router.post(
     if (!Number.isInteger(boardSize) || boardSize < 5 || boardSize > 19) {
       return res.status(400).json({ error: "Invalid boardSize" });
     }
-    if (!Number.isInteger(handicap) || handicap < 0 || handicap > 9) {
+    if (!isValidHandicap(boardSize, handicap)) {
       return res.status(400).json({ error: "Invalid handicap" });
     }
     if (typeof hostColor !== "string" || !VALID_COLORS.includes(hostColor)) {
@@ -107,8 +117,8 @@ router.post(
   },
 );
 
-// Get room info
-router.get("/rooms/:id", (req: Request, res: Response) => {
+// Get room info (rate-limited)
+router.get("/rooms/:id", roomReadLimiter, (req: Request, res: Response) => {
   try {
     const room = db
       .prepare(`SELECT * FROM online_rooms WHERE id = ?`)
@@ -138,6 +148,39 @@ router.get("/rooms/:id", (req: Request, res: Response) => {
     res.status(500).json({ error: "Failed to fetch room" });
   }
 });
+
+// Delete a waiting room when host cancels (authenticated via host roomToken)
+router.delete(
+  "/rooms/:id",
+  roomActionLimiter,
+  (req: Request, res: Response) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({ error: "Unauthorized" });
+    }
+
+    try {
+      const decoded = verifyRoomToken(authHeader.slice(7));
+      if (decoded.roomId !== req.params.id || decoded.role !== "host") {
+        return res.status(403).json({ error: "Forbidden" });
+      }
+
+      const result = db
+        .prepare(`DELETE FROM online_rooms WHERE id = ? AND status = 'waiting'`)
+        .run(req.params.id);
+
+      if (result.changes === 0) {
+        return res
+          .status(404)
+          .json({ error: "Waiting room not found or already started" });
+      }
+
+      return res.json({ message: "Room cancelled" });
+    } catch {
+      return res.status(401).json({ error: "Invalid token" });
+    }
+  },
+);
 
 // Join a room (atomic status='waiting' update prevents concurrent guest overwrite TOCTOU)
 router.post(
@@ -187,53 +230,57 @@ router.post(
 );
 
 // Get match record for a room (requires roomToken)
-router.get("/rooms/:id/match", (req: Request, res: Response) => {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith("Bearer ")) {
-    return res.status(401).json({ error: "Unauthorized" });
-  }
-
-  try {
-    const token = authHeader.slice(7);
-    const decoded = verifyRoomToken(token);
-    if (decoded.roomId !== req.params.id) {
-      return res.status(403).json({ error: "Forbidden" });
+router.get(
+  "/rooms/:id/match",
+  roomReadLimiter,
+  (req: Request, res: Response) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({ error: "Unauthorized" });
     }
 
-    const room = db
-      .prepare(`SELECT * FROM online_rooms WHERE id = ?`)
-      .get(req.params.id) as RoomRow | undefined;
+    try {
+      const token = authHeader.slice(7);
+      const decoded = verifyRoomToken(token);
+      if (decoded.roomId !== req.params.id) {
+        return res.status(403).json({ error: "Forbidden" });
+      }
 
-    if (!room) return res.status(404).json({ error: "Room not found" });
+      const room = db
+        .prepare(`SELECT * FROM online_rooms WHERE id = ?`)
+        .get(req.params.id) as RoomRow | undefined;
 
-    // Alias created_at to camelCase createdAt to match client ChatMessage contract
-    const chatRows = db
-      .prepare(
-        `SELECT sender, message, created_at AS createdAt FROM online_chat WHERE room_id = ? ORDER BY id`,
-      )
-      .all(req.params.id);
+      if (!room) return res.status(404).json({ error: "Room not found" });
 
-    res.json({
-      room: {
-        id: room.id,
-        status: room.status,
-        boardSize: room.board_size,
-        handicap: room.handicap,
-        hostNickname: room.host_nickname,
-        hostCharacter: room.host_character,
-        hostColor: room.host_color,
-        guestNickname: room.guest_nickname,
-        guestCharacter: room.guest_character,
-        moves: JSON.parse(room.moves),
-        currentPlayer: room.current_player,
-        winner: room.winner,
-        resultText: room.result_text,
-      },
-      chat: chatRows,
-    });
-  } catch {
-    return res.status(401).json({ error: "Invalid token" });
-  }
-});
+      // Alias created_at to camelCase createdAt to match client ChatMessage contract
+      const chatRows = db
+        .prepare(
+          `SELECT sender, message, created_at AS createdAt FROM online_chat WHERE room_id = ? ORDER BY id`,
+        )
+        .all(req.params.id);
+
+      res.json({
+        room: {
+          id: room.id,
+          status: room.status,
+          boardSize: room.board_size,
+          handicap: room.handicap,
+          hostNickname: room.host_nickname,
+          hostCharacter: room.host_character,
+          hostColor: room.host_color,
+          guestNickname: room.guest_nickname,
+          guestCharacter: room.guest_character,
+          moves: JSON.parse(room.moves),
+          currentPlayer: room.current_player,
+          winner: room.winner,
+          resultText: room.result_text,
+        },
+        chat: chatRows,
+      });
+    } catch {
+      return res.status(401).json({ error: "Invalid token" });
+    }
+  },
+);
 
 export default router;

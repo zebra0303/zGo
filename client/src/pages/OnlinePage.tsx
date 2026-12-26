@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, Suspense } from "react";
 import { useTranslation } from "react-i18next";
+import { useShallow } from "zustand/react/shallow";
 import { useRoute, navigateTo } from "@/shared/lib/router";
 import { useOnlineStore } from "@/entities/online/model/store";
 import { useGameStore } from "@/entities/match/model/store";
@@ -13,13 +14,14 @@ import { GameLayout } from "@/widgets/GameLayout";
 type RoomView = "loading" | "join" | "waiting" | "playing" | "error";
 
 const FloatingLanguageToggle = () => {
-  const { i18n } = useTranslation();
+  const { t, i18n } = useTranslation();
   const language = useGameStore((s) => s.language);
   const setGameConfig = useGameStore((s) => s.setGameConfig);
 
   return (
     <div className="absolute top-4 right-4 z-50">
       <select
+        aria-label={t("language")}
         value={language}
         onChange={(e) => {
           const lang = e.target.value as "ko" | "en";
@@ -52,6 +54,7 @@ const OnlinePage = () => {
             </h1>
             <button
               onClick={() => navigateTo({ page: "main" })}
+              aria-label={t("close")}
               className="text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 text-sm"
             >
               ✕
@@ -105,7 +108,14 @@ const FarewellPage = () => {
 
 const RoomPage = ({ roomId }: { roomId: string }) => {
   const { t } = useTranslation();
-  const { connectWs, disconnectWs, setRoomInfo } = useOnlineStore();
+  // Scope store subscription with useShallow to avoid re-renders on chat/notification updates
+  const { connectWs, disconnectWs, setRoomInfo } = useOnlineStore(
+    useShallow((s) => ({
+      connectWs: s.connectWs,
+      disconnectWs: s.disconnectWs,
+      setRoomInfo: s.setRoomInfo,
+    })),
+  );
   const [view, setView] = useState<RoomView>("loading");
   const [roomInfo, setLocalRoomInfo] = useState<RoomInfo | null>(null);
 
@@ -232,7 +242,7 @@ const RoomPage = ({ roomId }: { roomId: string }) => {
   if (view === "loading") {
     return (
       <div className="min-h-screen flex items-center justify-center">
-        <div className="animate-pulse text-gray-400">Loading...</div>
+        <div className="animate-pulse text-gray-400">{t("loading")}</div>
       </div>
     );
   }
@@ -315,7 +325,7 @@ const RoomPage = ({ roomId }: { roomId: string }) => {
     <Suspense
       fallback={
         <div className="min-h-screen flex items-center justify-center">
-          <div className="animate-pulse text-gray-400">Loading...</div>
+          <div className="animate-pulse text-gray-400">{t("loading")}</div>
         </div>
       }
     >

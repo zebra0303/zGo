@@ -1,9 +1,14 @@
 import { useState, useEffect, useCallback } from "react";
 import { useTranslation } from "react-i18next";
+import { useShallow } from "zustand/react/shallow";
 import { useOnlineStore } from "@/entities/online/model/store";
 import { CHARACTERS, RoomInfo } from "@/entities/online/model/types";
 import { navigateTo } from "@/shared/lib/router";
-import { API_BASE_URL, fetchWithAuth } from "@/shared/api/gameApi";
+import {
+  API_BASE_URL,
+  deleteOnlineRoom,
+  fetchWithAuth,
+} from "@/shared/api/gameApi";
 
 interface WaitingRoomProps {
   roomId: string;
@@ -12,8 +17,17 @@ interface WaitingRoomProps {
 
 const WaitingRoom = ({ roomId, onGameStart }: WaitingRoomProps) => {
   const { t } = useTranslation();
+  // Scope store subscription with useShallow to avoid unrelated re-renders
   const { myRole, myNickname, myCharacter, roomToken, connectWs } =
-    useOnlineStore();
+    useOnlineStore(
+      useShallow((s) => ({
+        myRole: s.myRole,
+        myNickname: s.myNickname,
+        myCharacter: s.myCharacter,
+        roomToken: s.roomToken,
+        connectWs: s.connectWs,
+      })),
+    );
 
   const [roomInfo, setRoomInfo] = useState<RoomInfo | null>(null);
   const [copied, setCopied] = useState(false);
@@ -132,11 +146,15 @@ const WaitingRoom = ({ roomId, onGameStart }: WaitingRoomProps) => {
 
       {/* Share URL */}
       <div className="space-y-2">
-        <label className="block text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wider">
+        <label
+          htmlFor="waiting-room-share-url"
+          className="block text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wider"
+        >
           {t("online.shareLink", { defaultValue: "Share this link" })}
         </label>
         <div className="flex gap-2">
           <input
+            id="waiting-room-share-url"
             type="text"
             value={shareUrl}
             readOnly
@@ -154,9 +172,12 @@ const WaitingRoom = ({ roomId, onGameStart }: WaitingRoomProps) => {
         </div>
       </div>
 
-      {/* Cancel */}
+      {/* Cancel (deletes waiting room on server to avoid ghost rooms) */}
       <button
-        onClick={() => {
+        onClick={async () => {
+          if (roomToken) {
+            await deleteOnlineRoom(roomId, roomToken).catch(() => {});
+          }
           useOnlineStore.getState().reset();
           navigateTo({ page: "main" });
         }}

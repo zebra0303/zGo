@@ -2,9 +2,23 @@ import { useEffect, useRef, useCallback } from "react";
 import { useTranslation } from "react-i18next";
 import { useShallow } from "zustand/react/shallow";
 import { useGameStore, getPathToNode } from "@/entities/match/model/store";
+import { HistoryNode } from "@/entities/match/model/types";
 import { fetchAIScore } from "@/shared/api/gameApi";
 import { playWinSound, playLoseSound } from "@/shared/lib/sound";
 import { buildMoveHistory } from "@/shared/lib/goUtils";
+
+/** Check whether targetNodeId lies on the primary (children[0]) main line from root. */
+export function isNodeOnMainLine(
+  root: HistoryNode,
+  targetNodeId: string,
+): boolean {
+  let curr: HistoryNode | undefined = root;
+  while (curr) {
+    if (curr.id === targetNodeId) return true;
+    curr = curr.children[0];
+  }
+  return false;
+}
 
 /**
  * Hook that manages game-over scoring, dead stone detection, and win/lose sounds.
@@ -12,7 +26,6 @@ import { buildMoveHistory } from "@/shared/lib/goUtils";
  */
 export const useGameScoring = () => {
   const { t } = useTranslation();
-  // Select only required store slices with useShallow to avoid unrelated re-renders
   const {
     currentPlayer,
     currentNode,
@@ -26,7 +39,6 @@ export const useGameScoring = () => {
     boardSize,
     handicap,
     setDeadStones,
-    gameResultText,
     winner,
     setGameResultText,
     setWinner,
@@ -46,7 +58,6 @@ export const useGameScoring = () => {
       boardSize: s.boardSize,
       handicap: s.handicap,
       setDeadStones: s.setDeadStones,
-      gameResultText: s.gameResultText,
       winner: s.winner,
       setGameResultText: s.setGameResultText,
       setWinner: s.setWinner,
@@ -78,6 +89,25 @@ export const useGameScoring = () => {
       scoringNodeRef.current = currentNode.id;
 
       const moveHistory = getMoveHistory();
+      const latestState = useGameStore.getState();
+
+      // In review mode, NEVER overwrite a saved result or compute match winner on a variation branch
+      if (isReviewMode) {
+        const hasSavedResult =
+          latestState.winner !== null || latestState.gameResultText !== null;
+        const onMainLine = isNodeOnMainLine(gameTree, currentNode.id);
+
+        if (hasSavedResult || !onMainLine) {
+          fetchAIScore(moveHistory, boardSize, handicap, abortController.signal)
+            .then((data) => {
+              if (data.deadStones) {
+                setDeadStones(data.deadStones);
+              }
+            })
+            .catch(() => {});
+          return () => abortController.abort();
+        }
+      }
 
       let isNaturalEnd = false;
       if (isGameOver && consecutivePasses >= 2) {
@@ -116,13 +146,7 @@ export const useGameScoring = () => {
         fetchAIScore(moveHistory, boardSize, handicap, abortController.signal)
           .then((data) => {
             if (data.error === "NOT_FINISHED") {
-              setGameResultText(
-                t("calcError") +
-                  ": " +
-                  t("scoringNotReady", {
-                    defaultValue: "대국이 아직 종료되지 않았습니다",
-                  }),
-              );
+              setGameResultText(t("calcError") + ": " + t("scoringNotReady"));
             } else if (data.score) {
               // Handle draw scores explicitly instead of mislabeling draws as White wins
               if (data.score === "0" || data.score === "D+0") {
@@ -158,7 +182,10 @@ export const useGameScoring = () => {
           .finally(() => setIsScoring(false));
       }
     } else {
-      if (gameResultText !== null) setGameResultText(null);
+      // Preserve saved gameResultText while stepping through moves in review mode
+      if (!isReviewMode && useGameStore.getState().gameResultText !== null) {
+        setGameResultText(null);
+      }
       if (scoringNodeRef.current !== null) scoringNodeRef.current = null;
     }
 
@@ -172,6 +199,7 @@ export const useGameScoring = () => {
     consecutivePasses,
     currentPlayer,
     getMoveHistory,
+    gameTree,
     t,
     boardSize,
     handicap,
@@ -179,7 +207,6 @@ export const useGameScoring = () => {
     setGameResultText,
     setWinner,
     setIsScoring,
-    gameResultText,
   ]);
 
   // Reset status when move node changes

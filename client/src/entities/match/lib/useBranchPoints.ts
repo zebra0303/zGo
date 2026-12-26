@@ -1,4 +1,5 @@
 import { useMemo } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { useGameStore, getPathToNode } from "@/entities/match/model/store";
 
 export interface BranchPoint {
@@ -14,7 +15,13 @@ export interface BranchPoint {
  * Each branch point is a node with more than one child (variation).
  */
 export const useBranchPoints = (): BranchPoint[] => {
-  const { currentNode, gameTree } = useGameStore();
+  // Scope store subscription with useShallow to avoid re-renders on unrelated store updates
+  const { currentNode, gameTree } = useGameStore(
+    useShallow((s) => ({
+      currentNode: s.currentNode,
+      gameTree: s.gameTree,
+    })),
+  );
 
   return useMemo(() => {
     const path = getPathToNode(gameTree, currentNode.id);

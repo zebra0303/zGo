@@ -1,4 +1,5 @@
 import { useMemo } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { useGameStore, getPathToNode } from "@/entities/match/model/store";
 import { HistoryNode } from "@/entities/match/model/types";
 
@@ -7,7 +8,13 @@ import { HistoryNode } from "@/entities/match/model/types";
  * from the current node. Used by ReviewPanelWidget.
  */
 export const useGamePath = () => {
-  const { currentNode, gameTree } = useGameStore();
+  // Scope store subscription with useShallow to avoid re-renders on unrelated store updates
+  const { currentNode, gameTree } = useGameStore(
+    useShallow((s) => ({
+      currentNode: s.currentNode,
+      gameTree: s.gameTree,
+    })),
+  );
 
   return useMemo(() => {
     const ancestorPath = getPathToNode(gameTree, currentNode.id) || [

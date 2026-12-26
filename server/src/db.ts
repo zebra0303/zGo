@@ -3,11 +3,12 @@ import path from "path";
 import fs from "fs";
 
 const dbDir = path.resolve(__dirname, "../database");
-if (!fs.existsSync(dbDir)) {
-  fs.mkdirSync(dbDir, { recursive: true });
+// Allow overriding SQLite path (e.g. ":memory:" in automated tests) without touching local data
+const dbPath = process.env.ZGO_DB_PATH || path.join(dbDir, "zgo.db");
+if (dbPath !== ":memory:" && !fs.existsSync(path.dirname(dbPath))) {
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 }
 
-const dbPath = path.join(dbDir, "zgo.db");
 const db: InstanceType<typeof Database> = new Database(dbPath);
 
 // perf: WAL mode and busy_timeout for concurrent reads/writes
@@ -64,6 +65,39 @@ db.exec(`CREATE TABLE IF NOT EXISTS online_chat (
 db.exec(
   `CREATE INDEX IF NOT EXISTS idx_online_chat_room_id ON online_chat(room_id)`,
 );
+// Index status + updated_at to keep periodic online room retention cleanup fast
+db.exec(
+  `CREATE INDEX IF NOT EXISTS idx_online_rooms_status_updated ON online_rooms(status, updated_at)`,
+);
+
+const WAITING_ROOM_TTL_MS = 24 * 60 * 60 * 1000;
+const STALE_ROOM_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** Delete abandoned waiting rooms (>24h) and old finished/stale rooms (>30d). */
+export function cleanupOldOnlineRooms(nowMs = Date.now()): {
+  deletedWaiting: number;
+  deletedStale: number;
+} {
+  const waitingCutoff = new Date(nowMs - WAITING_ROOM_TTL_MS).toISOString();
+  const staleCutoff = new Date(nowMs - STALE_ROOM_TTL_MS).toISOString();
+
+  const waitingResult = db
+    .prepare(
+      `DELETE FROM online_rooms WHERE status = 'waiting' AND updated_at < ?`,
+    )
+    .run(waitingCutoff);
+
+  const staleResult = db
+    .prepare(
+      `DELETE FROM online_rooms WHERE status != 'waiting' AND updated_at < ?`,
+    )
+    .run(staleCutoff);
+
+  return {
+    deletedWaiting: waitingResult.changes,
+    deletedStale: staleResult.changes,
+  };
+}
 
 console.log("Connected to the SQLite database at", dbPath);
 

@@ -12,9 +12,15 @@ import {
   getHandicapStones,
   Coords,
 } from "../katago/coords";
+import { setupBoard, scorePositionWithKataGo } from "../katago/scoring";
 import { getMoveTactics, getDetailedExplanation } from "../katago/tactics";
+import { isValidHandicap } from "../lib/goLogic";
 import { t } from "../shared/lib/i18n";
-import { requireAdmin, requireAdminOrRoomToken } from "../middleware/auth";
+import {
+  AuthenticatedRequest,
+  requireAdmin,
+  requireAdminOrRoomToken,
+} from "../middleware/auth";
 
 import db from "../db";
 
@@ -29,11 +35,43 @@ const aiLimiter = rateLimit({
   message: { error: "Too many AI requests, please slow down." },
 });
 
-/** Validate boardSize, handicap, and move coordinates to prevent GTP command injection. */
-function isValidBoardParams(
+// Stricter rate limiter for full-game SSE analysis
+const analyzeLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Too many game analysis requests, please wait a minute." },
+});
+
+const MAX_ROOM_ANALYZE_MOVES = 500;
+const activeRoomAnalyses = new Set<string>();
+
+/** Validate integer board coordinates within [0, boardSize - 1]. */
+export function isValidCoord(
+  coord: unknown,
+  boardSize: number,
+): coord is Coords {
+  if (!coord || typeof coord !== "object") return false;
+  const { x, y } = coord as Record<string, unknown>;
+  return (
+    typeof x === "number" &&
+    typeof y === "number" &&
+    Number.isInteger(x) &&
+    Number.isInteger(y) &&
+    x >= 0 &&
+    x < boardSize &&
+    y >= 0 &&
+    y < boardSize
+  );
+}
+
+/** Validate boardSize, handicap (0 or 2..9 on >=9x9), and move coordinates to prevent GTP injection. */
+export function isValidBoardParams(
   boardSize: unknown,
   handicap: unknown,
   moves?: unknown,
+  maxMoves = 1000,
 ): boardSize is number {
   if (
     typeof boardSize !== "number" ||
@@ -43,32 +81,135 @@ function isValidBoardParams(
   ) {
     return false;
   }
-  if (
-    typeof handicap !== "number" ||
-    !Number.isInteger(handicap) ||
-    handicap < 0 ||
-    handicap > 9
-  ) {
+  if (typeof handicap !== "number" || !isValidHandicap(boardSize, handicap)) {
     return false;
   }
   if (moves !== undefined) {
-    if (!Array.isArray(moves) || moves.length > 1000) return false;
+    if (!Array.isArray(moves) || moves.length > maxMoves) return false;
     for (const m of moves) {
       if (m === null) continue;
-      if (
-        typeof m !== "object" ||
-        !Number.isInteger((m as Coords).x) ||
-        !Number.isInteger((m as Coords).y) ||
-        (m as Coords).x < 0 ||
-        (m as Coords).x >= boardSize ||
-        (m as Coords).y < 0 ||
-        (m as Coords).y >= boardSize
-      ) {
+      if (!isValidCoord(m, boardSize)) {
         return false;
       }
     }
   }
   return true;
+}
+
+/** Validate 2D board matrix shape and cell values against boardSize. */
+export function isValidBoardMatrix(
+  board: unknown,
+  boardSize: number,
+): board is (string | null)[][] {
+  if (!Array.isArray(board) || board.length !== boardSize) return false;
+  for (const row of board) {
+    if (!Array.isArray(row) || row.length !== boardSize) return false;
+    for (const cell of row) {
+      if (cell !== null && cell !== "BLACK" && cell !== "WHITE") {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/** Validate optional teacherVisits within [10, 2000] rejecting NaN/Infinity. */
+export function isValidTeacherVisits(visits: unknown): boolean {
+  if (visits === undefined) return true;
+  return (
+    typeof visits === "number" &&
+    Number.isFinite(visits) &&
+    Number.isInteger(visits) &&
+    visits >= 10 &&
+    visits <= 2000
+  );
+}
+
+/** Validate optional aiDifficulty within integer range [1, 10]. */
+export function isValidAiDifficulty(difficulty: unknown): boolean {
+  if (difficulty === undefined) return true;
+  return (
+    typeof difficulty === "number" &&
+    Number.isFinite(difficulty) &&
+    Number.isInteger(difficulty) &&
+    difficulty >= 1 &&
+    difficulty <= 10
+  );
+}
+
+/** Validate optional critique coordinate payload bounds. */
+export function isValidCritiqueCoords(
+  lastUserMove: unknown,
+  lastRecommendations: unknown,
+  boardSize: number,
+): boolean {
+  if (lastUserMove !== undefined && !isValidCoord(lastUserMove, boardSize)) {
+    return false;
+  }
+  if (lastRecommendations !== undefined) {
+    if (
+      !Array.isArray(lastRecommendations) ||
+      lastRecommendations.length > 20
+    ) {
+      return false;
+    }
+    for (const rec of lastRecommendations) {
+      if (!isValidCoord(rec, boardSize)) return false;
+    }
+  }
+  return true;
+}
+
+/** Compute synchronous pure-JS tactical critique without invoking KataGo. */
+export function computeCritique(
+  board: (string | null)[][],
+  currentPlayer: "BLACK" | "WHITE",
+  lastUserMove: Coords | undefined,
+  lastRecommendations: Coords[] | undefined,
+  language: string,
+  boardSize: number,
+): string | null {
+  if (
+    !lastUserMove ||
+    !lastRecommendations ||
+    lastRecommendations.length === 0
+  ) {
+    return null;
+  }
+
+  const isFollowed = lastRecommendations.some(
+    (rec) => rec.x === lastUserMove.x && rec.y === lastUserMove.y,
+  );
+  if (isFollowed) return null;
+
+  const color = currentPlayer === "BLACK" ? "B" : "W";
+  const lastBestMove = lastRecommendations[0];
+  const uT = getMoveTactics(
+    lastUserMove.x,
+    lastUserMove.y,
+    board,
+    color,
+    language,
+    boardSize,
+  );
+  const bT = getMoveTactics(
+    lastBestMove.x,
+    lastBestMove.y,
+    board,
+    color,
+    language,
+    boardSize,
+  );
+
+  const key =
+    bT.urgency < uT.urgency
+      ? "ai.critique.missedUrgent"
+      : "ai.critique.efficientMove";
+  return t(language, key, {
+    label: bT.label,
+    bestMove: coordsToGtp(lastBestMove.x, lastBestMove.y, boardSize),
+    userMove: coordsToGtp(lastUserMove.x, lastUserMove.y, boardSize),
+  });
 }
 
 /** Helper to fetch system settings from DB with fallback */
@@ -83,8 +224,6 @@ const getSetting = (key: string, defaultValue: string): string => {
   }
 };
 
-const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
 interface AIMoveBody {
   board: (string | null)[][];
   currentPlayer: string;
@@ -97,6 +236,15 @@ interface AIMoveBody {
   language?: string;
   boardSize?: number;
   handicap?: number;
+}
+
+interface CritiqueBody {
+  board: (string | null)[][];
+  currentPlayer: string;
+  lastUserMove?: Coords;
+  lastRecommendations?: Coords[];
+  language?: string;
+  boardSize?: number;
 }
 
 interface AnalyzeBody {
@@ -124,83 +272,53 @@ const VISITS_MAP: Record<number, number> = {
   10: 100,
 };
 
-/** Replay moves incrementally or from scratch */
-const setupBoard = async (
-  boardSize: number,
-  handicap: number,
-  moves?: (Coords | null)[],
-) => {
-  const engine = getEngineState();
-  const moveCommands: string[] = [];
+// Lightweight synchronous critique endpoint — computes JS tactics critique without invoking KataGo
+router.post(
+  "/critique",
+  requireAdmin,
+  aiLimiter,
+  (req: Request, res: Response) => {
+    const {
+      board,
+      currentPlayer,
+      lastUserMove,
+      lastRecommendations,
+      language = "ko",
+      boardSize = 19,
+    } = (req.body ?? {}) as CritiqueBody;
 
-  if (moves && Array.isArray(moves)) {
-    for (let i = 0; i < moves.length; i++) {
-      const move = moves[i];
-      const moveColor =
-        handicap > 0 ? (i % 2 === 0 ? "W" : "B") : i % 2 === 0 ? "B" : "W";
-      const cmd = move
-        ? `play ${moveColor} ${coordsToGtp(move.x, move.y, boardSize)}`
-        : `play ${moveColor} pass`;
-      moveCommands.push(cmd);
+    if (!isValidBoardParams(boardSize, 0)) {
+      return res.status(400).json({ error: "Invalid boardSize" });
     }
-  }
-
-  const needsFullReset =
-    engine.boardSize !== boardSize ||
-    engine.handicap !== handicap ||
-    engine.moves.length > moveCommands.length;
-
-  let matchingPrefixCount = 0;
-  if (!needsFullReset) {
-    for (let i = 0; i < engine.moves.length; i++) {
-      if (engine.moves[i] === moveCommands[i]) {
-        matchingPrefixCount++;
-      } else {
-        break;
-      }
+    if (currentPlayer !== "BLACK" && currentPlayer !== "WHITE") {
+      return res.status(400).json({ error: "Invalid currentPlayer" });
     }
-  }
-
-  if (needsFullReset || matchingPrefixCount < engine.moves.length) {
-    // Full reset
-    await sendCommand(`boardsize ${boardSize}`);
-    await sendCommand(`komi 6.5`);
-    await sendCommand("clear_board");
-
-    if (handicap > 0) {
-      const stones = getHandicapStones(boardSize, handicap);
-      const handicapGtp = stones
-        .map((s) => coordsToGtp(s.x, s.y, boardSize))
-        .join(" ");
-      if (handicapGtp) await sendCommand(`set_free_handicap ${handicapGtp}`);
+    if (!isValidBoardMatrix(board, boardSize)) {
+      return res.status(400).json({ error: "Invalid board state" });
+    }
+    if (
+      !lastUserMove ||
+      !Array.isArray(lastRecommendations) ||
+      lastRecommendations.length === 0 ||
+      !isValidCritiqueCoords(lastUserMove, lastRecommendations, boardSize)
+    ) {
+      return res
+        .status(400)
+        .json({ error: "Invalid lastUserMove or lastRecommendations" });
     }
 
-    // Play all moves
-    for (const cmd of moveCommands) {
-      try {
-        await sendCommand(cmd);
-      } catch (e) {
-        console.warn(`Ignoring illegal move: ${cmd}`, (e as Error).message);
-      }
-    }
-  } else {
-    // Incremental update - play only new moves
-    for (let i = matchingPrefixCount; i < moveCommands.length; i++) {
-      try {
-        await sendCommand(moveCommands[i]);
-      } catch (e) {
-        console.warn(
-          `Ignoring illegal move: ${moveCommands[i]}`,
-          (e as Error).message,
-        );
-      }
-    }
-  }
+    const critique = computeCritique(
+      board,
+      currentPlayer,
+      lastUserMove,
+      lastRecommendations,
+      language === "en" ? "en" : "ko",
+      boardSize,
+    );
 
-  engine.boardSize = boardSize;
-  engine.handicap = handicap;
-  engine.moves = moveCommands;
-};
+    return res.json({ critique });
+  },
+);
 
 router.post(
   "/move",
@@ -229,26 +347,52 @@ router.post(
     if (currentPlayer !== "BLACK" && currentPlayer !== "WHITE") {
       return res.status(400).json({ error: "Invalid currentPlayer" });
     }
+    if (!isValidBoardMatrix(board, boardSize)) {
+      return res.status(400).json({ error: "Invalid board state" });
+    }
+    if (!isValidTeacherVisits(teacherVisits)) {
+      return res.status(400).json({
+        error: "teacherVisits must be an integer between 10 and 2000",
+      });
+    }
+    if (!isValidAiDifficulty(aiDifficulty)) {
+      return res
+        .status(400)
+        .json({ error: "aiDifficulty must be an integer between 1 and 10" });
+    }
+    if (!isValidCritiqueCoords(lastUserMove, lastRecommendations, boardSize)) {
+      return res
+        .status(400)
+        .json({ error: "Invalid lastUserMove or lastRecommendations" });
+    }
 
     const engine = getEngineState();
     if (!engine.isReady)
       return res.status(503).json({ error: "AI Engine not ready yet" });
 
+    const safeLanguage = language === "en" ? "en" : "ko";
+
     const executeKataGoTask = async (): Promise<void> => {
       const startTime = Date.now();
       try {
-        const moveDelay = parseInt(getSetting("ai_move_delay", "0"), 10);
+        const rawDelay = parseInt(getSetting("ai_move_delay", "0"), 10);
+        const moveDelay = Number.isFinite(rawDelay)
+          ? Math.min(Math.max(0, rawDelay), 10_000)
+          : 0;
 
         let targetVisits = isHintRequest
-          ? teacherVisits || 330
+          ? (teacherVisits ?? 330)
           : aiDifficulty
             ? VISITS_MAP[aiDifficulty] || 100
             : 100;
 
         // Apply global engine performance tuning (Thinking Depth Multiplier)
-        const visitsMultiplier = parseFloat(
+        const rawVisitsMul = parseFloat(
           getSetting("ai_visits_multiplier", "1.0"),
         );
+        const visitsMultiplier = Number.isFinite(rawVisitsMul)
+          ? Math.min(Math.max(0.1, rawVisitsMul), 5.0)
+          : 1.0;
         targetVisits = Math.max(1, Math.round(targetVisits * visitsMultiplier));
 
         if (engine.maxVisits !== targetVisits) {
@@ -267,8 +411,8 @@ router.post(
             let playoutAdvantage = 0.0;
 
             if (aiDifficulty === 1) {
-              temperature = 5.0; // 극단적인 무작위성 (초보자 수준)
-              playoutAdvantage = -3.0; // KataGo 허용 최솟값
+              temperature = 5.0; // Extreme randomness for beginner level
+              playoutAdvantage = -3.0; // KataGo minimum allowed value
             } else if (aiDifficulty <= 3) {
               temperature = 3.0;
               playoutAdvantage = -3.0;
@@ -284,9 +428,12 @@ router.post(
             }
 
             // Apply global engine performance tuning (Error Frequency Multiplier)
-            const tempMultiplier = parseFloat(
+            const rawTempMul = parseFloat(
               getSetting("ai_temp_multiplier", "1.0"),
             );
+            const tempMultiplier = Number.isFinite(rawTempMul)
+              ? Math.min(Math.max(0.1, rawTempMul), 5.0)
+              : 1.0;
             temperature = Math.min(5.0, temperature * tempMultiplier);
 
             await sendCommand(
@@ -297,18 +444,13 @@ router.post(
             );
 
             // Disable resignation for all amateur levels (1-10) to ensure completion
-            if (aiDifficulty <= 10) {
-              await sendCommand("kata-set-param allowResignation false");
-            } else {
-              await sendCommand("kata-set-param allowResignation true");
-            }
+            await sendCommand("kata-set-param allowResignation false");
 
-            // Level 1: Make it randomly pick from more candidates by not pruning bad moves
+            // Level 1: randomly pick from more candidates by not pruning bad moves
             if (aiDifficulty === 1) {
               await sendCommand(`kata-set-param chosenMoveSubtract 0`);
               await sendCommand(`kata-set-param chosenMovePrune 0`);
             } else {
-              // Reset to defaults
               await sendCommand(`kata-set-param chosenMoveSubtract 0`);
               await sendCommand(`kata-set-param chosenMovePrune 1`);
             }
@@ -316,9 +458,12 @@ router.post(
             console.warn("Failed to set amateur params:", (e as Error).message);
           }
         } else {
+          // Reset all amateur overrides including chosenMovePrune so Lv 1 settings never leak into hints
           try {
             await sendCommand(`kata-set-param chosenMoveTemperature 0.1`);
             await sendCommand(`kata-set-param playoutDoublingAdvantage 0.0`);
+            await sendCommand(`kata-set-param chosenMoveSubtract 0`);
+            await sendCommand(`kata-set-param chosenMovePrune 1`);
             await sendCommand("kata-set-param allowResignation true");
           } catch {
             // Ignore reset errors
@@ -328,84 +473,50 @@ router.post(
         await setupBoard(boardSize, handicap, moves);
 
         const color = currentPlayer === "BLACK" ? "B" : "W";
+        const critique = computeCritique(
+          board,
+          currentPlayer,
+          lastUserMove,
+          lastRecommendations,
+          safeLanguage,
+          boardSize,
+        );
 
-        // Generate critique if user ignored recommendations
-        let critique: string | null = null;
-        if (
-          lastUserMove &&
-          lastRecommendations &&
-          lastRecommendations.length > 0
-        ) {
-          const isFollowed = lastRecommendations.some(
-            (rec) => rec.x === lastUserMove.x && rec.y === lastUserMove.y,
-          );
-          if (!isFollowed) {
-            const lastBestMove = lastRecommendations[0];
-            const uT = getMoveTactics(
-              lastUserMove.x,
-              lastUserMove.y,
-              board,
-              color,
-              language,
-              boardSize,
-            );
-            const bT = getMoveTactics(
-              lastBestMove.x,
-              lastBestMove.y,
-              board,
-              color,
-              language,
-              boardSize,
-            );
-            if (bT.urgency < uT.urgency)
-              critique = t(language, "ai.critique.missedUrgent", {
-                label: bT.label,
-                bestMove: coordsToGtp(
-                  lastBestMove.x,
-                  lastBestMove.y,
-                  boardSize,
-                ),
-                userMove: coordsToGtp(
-                  lastUserMove.x,
-                  lastUserMove.y,
-                  boardSize,
-                ),
-              });
-            else
-              critique = t(language, "ai.critique.efficientMove", {
-                label: bT.label,
-                bestMove: coordsToGtp(
-                  lastBestMove.x,
-                  lastBestMove.y,
-                  boardSize,
-                ),
-                userMove: coordsToGtp(
-                  lastUserMove.x,
-                  lastUserMove.y,
-                  boardSize,
-                ),
-              });
-          }
-        }
-
-        const sendDelayedResponse = (data: any) => {
+        const sendDelayedResponse = (data: Record<string, unknown>) => {
           const elapsedTime = Date.now() - startTime;
           const remainingDelay = Math.max(0, moveDelay - elapsedTime);
+          const sendNow = () => {
+            // Guard against client disconnect before delayed response fires
+            if (!res.headersSent && !res.writableEnded) {
+              res.json(data);
+            }
+          };
           if (remainingDelay > 0) {
-            setTimeout(() => res.json(data), remainingDelay);
+            setTimeout(sendNow, remainingDelay);
           } else {
-            res.json(data);
+            sendNow();
           }
         };
 
         if (isHintRequest) {
           engine.resetRecommendations();
           const response = await sendCommand(`genmove ${color}`);
+          const lowRes = response.trim().toLowerCase();
           const coords = gtpToCoords(response, boardSize);
+
+          // Undo any non-resign genmove (including "pass") BEFORE returning so KataGo stays synced
+          if (lowRes !== "resign") {
+            try {
+              await sendCommand("undo");
+            } catch (e) {
+              console.warn("Undo failed:", (e as Error).message);
+            }
+          }
+
           if (!coords) {
             sendDelayedResponse({
               pass: true,
-              explanation: t(language, "ai.critique.noPlayable"),
+              explanation: t(safeLanguage, "ai.critique.noPlayable"),
               critique,
             });
             return;
@@ -428,7 +539,7 @@ router.post(
                   loc.y,
                   board,
                   color,
-                  language,
+                  safeLanguage,
                   boardSize,
                 ),
               };
@@ -446,20 +557,10 @@ router.post(
                 coords.y,
                 board,
                 color,
-                language,
+                safeLanguage,
                 boardSize,
               ),
             });
-
-          const lowRes = response.toLowerCase();
-          // In GTP, genmove returning "pass" still plays a pass on the engine board — undo everything except "resign"
-          if (lowRes !== "resign") {
-            try {
-              await sendCommand("undo");
-            } catch (e) {
-              console.warn("Undo failed:", (e as Error).message);
-            }
-          }
 
           sendDelayedResponse({
             recommendations: recs,
@@ -468,7 +569,7 @@ router.post(
           });
         } else {
           const response = await sendCommand(`genmove ${color}`);
-          const lowRes = response.toLowerCase();
+          const lowRes = response.trim().toLowerCase();
 
           if (lowRes === "pass") {
             engine.moves.push(`play ${color} pass`);
@@ -489,7 +590,7 @@ router.post(
         }
       } catch (err) {
         console.error("API Error in /api/ai/move:", err);
-        if (!res.headersSent)
+        if (!res.headersSent && !res.writableEnded)
           res.status(500).json({ error: "AI move generation failed" });
       }
     };
@@ -503,8 +604,12 @@ router.post(
 router.post(
   "/analyze-game",
   requireAdminOrRoomToken,
-  aiLimiter,
+  analyzeLimiter,
   (req: Request, res: Response) => {
+    const auth = (req as AuthenticatedRequest).auth;
+    const isRoomToken = auth?.type === "online_room";
+    const maxMoves = isRoomToken ? MAX_ROOM_ANALYZE_MOVES : 1000;
+
     const {
       moves,
       boardSize = 19,
@@ -513,7 +618,7 @@ router.post(
 
     if (
       !Array.isArray(moves) ||
-      !isValidBoardParams(boardSize, handicap, moves)
+      !isValidBoardParams(boardSize, handicap, moves, maxMoves)
     ) {
       return res
         .status(400)
@@ -523,6 +628,18 @@ router.post(
     const engine = getEngineState();
     if (!engine.isReady)
       return res.status(503).json({ error: "AI Engine not ready yet" });
+
+    // Limit online room tokens to 1 concurrent game analysis globally to protect KataGo throughput
+    let roomLockKey: string | null = null;
+    if (isRoomToken) {
+      if (activeRoomAnalyses.size >= 1) {
+        return res
+          .status(429)
+          .json({ error: "Another online analysis is already in progress." });
+      }
+      roomLockKey = auth.roomId;
+      activeRoomAnalyses.add(roomLockKey);
+    }
 
     res.writeHead(200, {
       "Content-Type": "text/event-stream",
@@ -541,9 +658,17 @@ router.post(
       }
     };
 
+    const releaseRoomLock = () => {
+      if (roomLockKey) {
+        activeRoomAnalyses.delete(roomLockKey);
+        roomLockKey = null;
+      }
+    };
+
     // Route analysis through enqueueApiTask to eliminate concurrent spin-wait queue races
     const enqueued = enqueueApiTask(async () => {
       if (aborted) {
+        releaseRoomLock();
         if (!res.writableEnded) res.end();
         return;
       }
@@ -555,15 +680,22 @@ router.post(
         engine.handicap = null;
         engine.moves = [];
 
+        // Explicitly reset amateur overrides before analyzing so evaluations are neutral
         try {
+          await sendCommand(`kata-set-param playoutDoublingAdvantage 0.0`);
+          await sendCommand(`kata-set-param chosenMoveTemperature 0.0`);
+          await sendCommand(`kata-set-param chosenMoveSubtract 0`);
+          await sendCommand(`kata-set-param chosenMovePrune 1`);
+          await sendCommand(`kata-set-param allowResignation false`);
           await sendCommand(`kata-set-param maxVisits 50`);
           engine.maxVisits = 50;
         } catch (e) {
-          console.warn("Failed to set maxVisits:", (e as Error).message);
+          console.warn("Failed to set analysis params:", (e as Error).message);
         }
 
         await sendCommand(`boardsize ${boardSize}`);
-        await sendCommand(`komi 6.5`);
+        // Standard komi: 0.5 for handicap games, 6.5 for even games
+        await sendCommand(`komi ${handicap > 0 ? "0.5" : "6.5"}`);
         await sendCommand("clear_board");
         if (handicap > 0) {
           const stones = getHandicapStones(boardSize, handicap);
@@ -604,16 +736,25 @@ router.post(
           if (aborted) break;
 
           const nextColor = color === "B" ? "W" : "B";
+          let genRes: string;
           try {
-            const genRes = await sendCommand(`genmove ${nextColor}`);
-            await new Promise((resolve) => setTimeout(resolve, 50));
-            // Only undo if KataGo actually placed a move/pass (resign does not mutate board)
-            if (genRes.trim().toLowerCase() !== "resign") {
-              await sendCommand("undo");
-            }
+            genRes = await sendCommand(`genmove ${nextColor}`);
           } catch {
             safeWrite({ moveIndex: i, winRate: 50 });
             continue;
+          }
+
+          await new Promise((resolve) => setTimeout(resolve, 50));
+
+          // Abort cleanly if undo fails so remaining moves are not analyzed on a desynced board
+          if (genRes.trim().toLowerCase() !== "resign") {
+            try {
+              await sendCommand("undo");
+            } catch (undoErr) {
+              console.error("[Analysis] Undo failed; aborting:", undoErr);
+              safeWrite({ error: "Game analysis failed" });
+              return;
+            }
           }
 
           const blackWinRate =
@@ -625,8 +766,12 @@ router.post(
         }
 
         safeWrite({ done: true });
-
-        if (prevMaxVisits && prevMaxVisits !== 50) {
+      } catch (err) {
+        console.error("[Analysis] Error:", err);
+        safeWrite({ error: "Game analysis failed" });
+      } finally {
+        // Always restore prevMaxVisits even on abort or error
+        if (prevMaxVisits && prevMaxVisits !== 50 && engine.isReady) {
           try {
             await sendCommand(`kata-set-param maxVisits ${prevMaxVisits}`);
             engine.maxVisits = prevMaxVisits;
@@ -634,19 +779,17 @@ router.post(
             /* ignore restore errors */
           }
         }
-      } catch (err) {
-        console.error("[Analysis] Error:", err);
-        safeWrite({ error: "Game analysis failed" });
-      } finally {
         // Force fresh board sync on next /move or /score request
         engine.boardSize = null;
         engine.handicap = null;
         engine.moves = [];
+        releaseRoomLock();
         if (!res.writableEnded) res.end();
       }
     });
 
     if (!enqueued) {
+      releaseRoomLock();
       safeWrite({ error: "AI queue is busy, please retry." });
       if (!res.writableEnded) res.end();
     }
@@ -674,52 +817,23 @@ router.post(
     if (!engine.isReady)
       return res.status(503).json({ error: "AI Engine not ready yet" });
 
-    const executeScoreTask = async (): Promise<void> => {
-      try {
-        await setupBoard(boardSize, handicap, moves);
-
-        let scoreResponse: string;
-        let scoreUnavailable = false;
-        try {
-          const rawScore = await sendCommand("final_score");
-          scoreResponse = rawScore.trim();
-        } catch (e) {
-          console.warn("final_score failed:", (e as Error).message);
-          scoreResponse = "Score unavailable (game may not be finished)";
-          scoreUnavailable = true;
-        }
-
-        let deadStones: Coords[] = [];
-        try {
-          const deadStonesResponse = await sendCommand(
-            "final_status_list dead",
-          );
-          if (deadStonesResponse?.trim()) {
-            deadStones = deadStonesResponse
-              .trim()
-              .split(/\s+/)
-              .filter((gtp) => gtp.length >= 2)
-              .map((gtp) => gtpToCoords(gtp, boardSize))
-              .filter((coord): coord is Coords => coord !== null);
-          }
-        } catch (e) {
-          console.warn("final_status_list dead failed:", (e as Error).message);
-        }
-
+    try {
+      const result = await scorePositionWithKataGo(moves, boardSize, handicap);
+      if (!res.headersSent && !res.writableEnded) {
         res.json({
-          score: scoreResponse,
-          deadStones,
-          error: scoreUnavailable ? "NOT_FINISHED" : null,
+          score: result.score,
+          deadStones: result.deadStones,
+          error: result.error,
         });
-      } catch (err) {
-        console.error("API Error in /api/ai/score:", err);
-        if (!res.headersSent)
-          res.status(500).json({ error: "Failed to score game" });
       }
-    };
-
-    if (!enqueueApiTask(executeScoreTask)) {
-      return res.status(503).json({ error: "AI queue is busy, please retry." });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "";
+      if (msg.includes("queue is busy") || msg.includes("not ready")) {
+        return res.status(503).json({ error: msg });
+      }
+      console.error("API Error in /api/ai/score:", err);
+      if (!res.headersSent && !res.writableEnded)
+        res.status(500).json({ error: "Failed to score game" });
     }
   },
 );

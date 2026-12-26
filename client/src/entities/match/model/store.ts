@@ -277,23 +277,36 @@ export const useGameStore = create<GameState>()(
       ) => set({ analysisProgress: progress }),
 
       // Undo last human move in PvAI (goes back 2 moves: AI response + human move)
+      // Prunes undone branch child so subsequent play remains children[0] (main line)
       undoMove: () => {
-        const { gameTree, currentNode, handicap, undoUsedInGame } = get();
-        if (undoUsedInGame) return;
+        const { gameTree, currentNode, handicap, undoUsedInGame, isGameOver } =
+          get();
+        if (undoUsedInGame || isGameOver) return;
         const path = getPathToNode(gameTree, currentNode.id);
         if (!path || path.length < 3) return; // need at least root + human move + AI move
         const targetNode = path[path.length - 3]; // 2 moves back
-        set({
-          currentNode: targetNode,
-          board: targetNode.board,
-          currentPlayer: getPlayerForMove(targetNode.moveIndex, handicap),
-          ignoredRecommendation: null,
-          deadStones: null,
-          showDeadStones: false,
-          teacherCritique: null,
-          consecutivePasses: 0,
-          undoUsedInGame: true,
-        });
+        const undoneChildId = path[path.length - 2].id;
+        set(
+          produce((draft) => {
+            const targetInTree = getNode(draft.gameTree, targetNode.id);
+            if (!targetInTree) return;
+            targetInTree.children = targetInTree.children.filter(
+              (child: HistoryNode) => child.id !== undoneChildId,
+            );
+            draft.currentNode = targetInTree;
+            draft.board = targetInTree.board;
+            draft.currentPlayer = getPlayerForMove(
+              targetInTree.moveIndex,
+              handicap,
+            );
+            draft.ignoredRecommendation = null;
+            draft.deadStones = null;
+            draft.showDeadStones = false;
+            draft.teacherCritique = null;
+            draft.consecutivePasses = 0;
+            draft.undoUsedInGame = true;
+          }),
+        );
       },
 
       goToPreviousMove: () => {
@@ -476,7 +489,8 @@ export const useGameStore = create<GameState>()(
           if (newState.aiDifficulty > 10) {
             newState.aiDifficulty = 10;
           }
-          if (newState.boardSize <= 9) {
+          // Enforce consistent handicap rules (reject 1 or negative; clamp to valid board limits)
+          if (newState.boardSize <= 9 || newState.handicap <= 1) {
             newState.handicap = 0;
           } else if (newState.handicap > Math.min(9, newState.boardSize - 9)) {
             newState.handicap = Math.min(9, newState.boardSize - 9);
@@ -507,7 +521,7 @@ export const useGameStore = create<GameState>()(
           isReviewMode: false,
           showDeadStones: false,
           ignoredRecommendation: null,
-          teacherVisits: 330,
+          teacherCritique: null,
           deadStones: null,
           reviewChat: null,
           gameResultText: null,
@@ -536,20 +550,24 @@ export const useGameStore = create<GameState>()(
         }
       }),
       partialize: (state) => {
-        // Exclude non-serializable tree refs and transient analysis state
-        // eslint-disable-next-line @typescript-eslint/no-unused-vars
-        const { gameTree, currentNode, ...rest } = state;
-        const persistable = Object.fromEntries(
-          Object.entries(rest).filter(
-            ([k]) =>
-              k !== "isAnalyzing" &&
-              k !== "analysisProgress" &&
-              k !== "reviewChat" &&
-              k !== "confirmDialog",
-          ),
+        // Exclude non-serializable tree refs, full board matrix (reconstructed from zgo-game-tree), and transient UI state
+        const TRANSIENT_KEYS = new Set([
+          "gameTree",
+          "currentNode",
+          "board",
+          "isScoring",
+          "deadStones",
+          "ignoredRecommendation",
+          "teacherCritique",
+          "isAnalyzing",
+          "analysisProgress",
+          "reviewChat",
+          "confirmDialog",
+          "aiForceTurnCounter",
+        ]);
+        return Object.fromEntries(
+          Object.entries(state).filter(([k]) => !TRANSIENT_KEYS.has(k)),
         );
-
-        return persistable;
       },
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       merge: (persistedState: any, currentState) => {
@@ -563,15 +581,26 @@ export const useGameStore = create<GameState>()(
           console.error("Failed to parse saved game tree", e);
         }
 
-        if (!savedTreeData || !savedTreeData.flatTree)
-          return { ...currentState, ...persistedState };
+        const boardSize = persistedState?.boardSize ?? currentState.boardSize;
+        const handicap = persistedState?.handicap ?? currentState.handicap;
+
+        if (!savedTreeData || !savedTreeData.flatTree) {
+          const root = createInitialNode(boardSize, handicap);
+          return {
+            ...currentState,
+            ...persistedState,
+            gameTree: root,
+            currentNode: root,
+            board: root.board,
+          };
+        }
 
         try {
           const { root, current } = reconstructTree(
             savedTreeData.flatTree,
             savedTreeData.currentNodeId,
-            persistedState.boardSize ?? currentState.boardSize,
-            persistedState.handicap ?? currentState.handicap,
+            boardSize,
+            handicap,
           );
 
           return {
@@ -584,7 +613,14 @@ export const useGameStore = create<GameState>()(
         } catch (e) {
           // Recover cleanly if persisted game tree is corrupted
           console.error("Failed to reconstruct saved game tree", e);
-          return { ...currentState, ...persistedState };
+          const root = createInitialNode(boardSize, handicap);
+          return {
+            ...currentState,
+            ...persistedState,
+            gameTree: root,
+            currentNode: root,
+            board: root.board,
+          };
         }
       },
     },
@@ -682,13 +718,14 @@ export function startReviewAnalysis(): void {
   let lastProcessedMoveIndex = 0;
 
   const flushUpdates = () => {
+    rafId = null;
+    if (analysisAbort !== abortController) return;
     const store = useGameStore.getState();
     if (pendingUpdates.length > 0) {
       store.updateWinRates(pendingUpdates);
       pendingUpdates = [];
     }
     store.setAnalysisProgress({ current: lastProcessedMoveIndex, total });
-    rafId = null;
   };
 
   analyzeGame(
@@ -696,6 +733,7 @@ export function startReviewAnalysis(): void {
     state.boardSize,
     state.handicap,
     (moveIndex, winRate) => {
+      if (analysisAbort !== abortController) return;
       if (nodeIds[moveIndex]) {
         pendingUpdates.push({ nodeId: nodeIds[moveIndex], winRate });
       }
@@ -710,6 +748,9 @@ export function startReviewAnalysis(): void {
   )
     .then(() => {
       if (rafId) cancelAnimationFrame(rafId);
+      // Guard against stale completion clobbering a newer analysis run
+      if (analysisAbort !== abortController) return;
+      analysisAbort = null;
       const store = useGameStore.getState();
       if (pendingUpdates.length > 0) {
         store.updateWinRates(pendingUpdates);
@@ -719,6 +760,8 @@ export function startReviewAnalysis(): void {
     })
     .catch((err) => {
       if (rafId) cancelAnimationFrame(rafId);
+      if (analysisAbort !== abortController) return;
+      analysisAbort = null;
       if (err.name !== "AbortError") console.error("Analysis failed:", err);
       const store = useGameStore.getState();
       store.setIsAnalyzing(false);

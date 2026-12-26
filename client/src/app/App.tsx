@@ -3,7 +3,8 @@ import { useGameStore } from "@/entities/match/model/store";
 import { useTranslation } from "react-i18next";
 import { API_BASE_URL, fetchWithAuth } from "@/shared/api/gameApi";
 import { useShallow } from "zustand/react/shallow";
-import { ErrorBoundary } from "@zebra/core/client";
+import { ErrorBoundary, ToastContainer } from "@zebra/core/client";
+import { useToastStore } from "@/shared/model/toastStore";
 import {
   applyPrimaryColor,
   applyFontFamily,
@@ -60,17 +61,21 @@ function App() {
       fontFamily: state.fontFamily,
     })),
   );
-  const { i18n } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const { toasts, removeToast } = useToastStore(
+    useShallow((s) => ({ toasts: s.toasts, removeToast: s.removeToast })),
+  );
   const route = useRoute();
   const [authState, setAuthState] = useState<
     "loading" | "setup" | "login" | "authenticated"
   >("loading");
 
-  // Sync language from Zustand store to i18n
+  // Sync language from Zustand store to i18n and HTML document lang attribute (WCAG 3.1.1)
   useEffect(() => {
     if (i18n.language !== language) {
       i18n.changeLanguage(language);
     }
+    document.documentElement.lang = language;
   }, [language, i18n]);
 
   // Reactive theme application
@@ -172,7 +177,9 @@ function App() {
           <Suspense
             fallback={
               <div className="min-h-screen flex items-center justify-center">
-                <div className="animate-pulse text-gray-400">Loading...</div>
+                <div className="animate-pulse text-gray-400">
+                  {t("loading")}
+                </div>
               </div>
             }
           >
@@ -185,7 +192,9 @@ function App() {
     if (authState === "loading") {
       return (
         <div className="min-h-screen flex items-center justify-center bg-gray-100 dark:bg-gray-900">
-          <div className="animate-pulse text-gray-400 text-sm">Loading...</div>
+          <div className="animate-pulse text-gray-400 text-sm">
+            {t("loading")}
+          </div>
         </div>
       );
     }
@@ -208,7 +217,9 @@ function App() {
           <Suspense
             fallback={
               <div className="min-h-screen flex items-center justify-center">
-                <div className="animate-pulse text-gray-400">Loading...</div>
+                <div className="animate-pulse text-gray-400">
+                  {t("loading")}
+                </div>
               </div>
             }
           >
@@ -223,7 +234,7 @@ function App() {
         <Suspense
           fallback={
             <div className="min-h-screen flex items-center justify-center">
-              <div className="animate-pulse text-gray-400">Loading...</div>
+              <div className="animate-pulse text-gray-400">{t("loading")}</div>
             </div>
           }
         >
@@ -233,8 +244,17 @@ function App() {
     );
   };
 
-  // Wrap root app in ErrorBoundary to prevent unhandled render errors from blanking the UI
-  return <ErrorBoundary>{renderContent()}</ErrorBoundary>;
+  // Wrap root app in ErrorBoundary and mount global @zebra/core ToastContainer
+  return (
+    <ErrorBoundary>
+      {renderContent()}
+      <ToastContainer
+        toasts={toasts}
+        removeToast={removeToast}
+        closeLabel={t("close")}
+      />
+    </ErrorBoundary>
+  );
 }
 
 export default App;

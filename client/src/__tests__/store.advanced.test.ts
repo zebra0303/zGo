@@ -103,6 +103,35 @@ describe("Game Store — Undo Move", () => {
     useGameStore.getState().resetGame();
     expect(useGameStore.getState().undoUsedInGame).toBe(false);
   });
+
+  it("should prune undone branch so subsequent move remains main line (children[0])", () => {
+    useGameStore.getState().placeStone(3, 3); // move 1
+    useGameStore.getState().placeStone(4, 4); // move 2
+    useGameStore.getState().placeStone(5, 5); // move 3 (to be undone)
+    useGameStore.getState().placeStone(6, 6); // move 4 (to be undone)
+
+    useGameStore.getState().undoMove();
+    expect(useGameStore.getState().currentNode.children).toHaveLength(0);
+
+    // Next move played becomes children[0] (main line)
+    useGameStore.getState().placeStone(10, 10);
+    const move2Node = useGameStore.getState().gameTree.children[0].children[0];
+    expect(move2Node.children).toHaveLength(1);
+    expect(move2Node.children[0].x).toBe(10);
+    expect(move2Node.children[0].y).toBe(10);
+  });
+
+  it("should block undoMove when game is already over", () => {
+    useGameStore.getState().placeStone(3, 3);
+    useGameStore.getState().placeStone(4, 4);
+    useGameStore.getState().placeStone(5, 5);
+    useGameStore.getState().placeStone(6, 6);
+    useGameStore.getState().resignGame();
+
+    useGameStore.getState().undoMove();
+    expect(useGameStore.getState().currentNode.moveIndex).toBe(4);
+    expect(useGameStore.getState().undoUsedInGame).toBe(false);
+  });
 });
 
 describe("Game Store — Navigation (setMoveIndex & setCurrentNode)", () => {
@@ -342,5 +371,14 @@ describe("Game Store — Game Config", () => {
 
     useGameStore.getState().setGameConfig({ boardSize: 9 });
     expect(useGameStore.getState().handicap).toBe(0);
+  });
+
+  it("should clamp handicap=1 to 0 and preserve teacherVisits across resetGame", () => {
+    useGameStore.getState().setGameConfig({ boardSize: 19, handicap: 1 });
+    expect(useGameStore.getState().handicap).toBe(0);
+
+    useGameStore.getState().setGameConfig({ teacherVisits: 750 });
+    useGameStore.getState().resetGame();
+    expect(useGameStore.getState().teacherVisits).toBe(750);
   });
 });

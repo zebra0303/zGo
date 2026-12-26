@@ -1,21 +1,20 @@
 import { useEffect, useRef, useCallback } from "react";
-import { useTranslation } from "react-i18next";
 import { useShallow } from "zustand/react/shallow";
 import { useGameStore, getPathToNode } from "@/entities/match/model/store";
 import { fetchAIMove } from "@/shared/api/gameApi";
 import { playStoneSound, playPassSound } from "@/shared/lib/sound";
 import { buildMoveHistory } from "@/shared/lib/goUtils";
+import { useToastStore } from "@/shared/model/toastStore";
+import i18n from "@/shared/config/i18n";
 
 /**
  * Hook that manages AI auto-play in PvAI mode.
  * Extracted from SidebarWidget to reduce complexity (SRP).
  *
- * Uses a ref-based closure pattern to prevent gameTree changes
- * (e.g., from updateWinRate) from aborting in-flight AI requests.
+ * Uses a ref-based closure pattern and reads sound/language dynamically via getState()
+ * so toggling mute, volume, language, or winrate updates never aborts in-flight AI thinking.
  */
 export const useAITurn = () => {
-  const { t } = useTranslation();
-  // Select only required fields with useShallow to avoid unnecessary re-renders
   const {
     board,
     currentPlayer,
@@ -28,9 +27,6 @@ export const useAITurn = () => {
     resignGame,
     isGameOver,
     isReviewMode,
-    soundEnabled,
-    soundVolume,
-    language,
     boardSize,
     handicap,
     updateWinRate,
@@ -49,9 +45,6 @@ export const useAITurn = () => {
       resignGame: s.resignGame,
       isGameOver: s.isGameOver,
       isReviewMode: s.isReviewMode,
-      soundEnabled: s.soundEnabled,
-      soundVolume: s.soundVolume,
-      language: s.language,
       boardSize: s.boardSize,
       handicap: s.handicap,
       updateWinRate: s.updateWinRate,
@@ -99,6 +92,8 @@ export const useAITurn = () => {
       const MAX_RETRIES = 3;
       for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
         try {
+          // Read language dynamically so changing UI language does not abort in-flight AI request
+          const { language } = useGameStore.getState();
           const response = await fetchAIMove(
             board,
             currentPlayer,
@@ -123,14 +118,17 @@ export const useAITurn = () => {
             );
           }
 
+          // Read latest sound preferences at playback time so mute/volume changes don't restart AI turn
+          const { soundEnabled, soundVolume } = useGameStore.getState();
+
           if (response.pass) {
             passTurn();
-            playPassSound(soundEnabled, soundVolume); // AI pass sound
+            playPassSound(soundEnabled, soundVolume);
           } else if (response.resign) {
             resignGame();
           } else if (response.move) {
             placeStone(response.move.x, response.move.y);
-            playStoneSound(soundEnabled, soundVolume); // AI stone sound
+            playStoneSound(soundEnabled, soundVolume);
           }
           return;
         } catch (err) {
@@ -149,6 +147,12 @@ export const useAITurn = () => {
             if (!isActive) return;
           } else {
             console.error("AI Move Error after retries:", error);
+            useToastStore.getState().showToast(
+              i18n.t("aiMoveFailed", {
+                defaultValue: "AI move failed. Try restarting the engine.",
+              }),
+              "error",
+            );
           }
         }
       }
@@ -171,8 +175,8 @@ export const useAITurn = () => {
       isActive = false;
       abortController.abort();
     };
-    // Intentionally excludes getMoveHistory, updateWinRate, currentNode.id
-    // to prevent gameTree changes from aborting in-flight AI requests.
+    // Intentionally excludes getMoveHistory, updateWinRate, currentNode.id, sound, and language
+    // so non-gameplay settings changes never abort in-flight AI thinking.
   }, [
     gameMode,
     currentPlayer,
@@ -183,11 +187,7 @@ export const useAITurn = () => {
     placeStone,
     passTurn,
     resignGame,
-    soundEnabled,
-    soundVolume,
     aiDifficulty,
-    t,
-    language,
     boardSize,
     handicap,
     aiForceTurnCounter,

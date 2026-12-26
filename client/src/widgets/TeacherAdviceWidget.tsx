@@ -1,9 +1,8 @@
 import React, { useEffect, useRef, useCallback, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useGameStore, getPathToNode } from "@/entities/match/model/store";
-import { HistoryNode } from "@/entities/match/model/types";
 import { useAIHintQuery } from "@/features/board/lib/useAIHintQuery";
-import { API_BASE_URL, fetchWithAuth } from "@/shared/api/gameApi";
+import { fetchAICritique } from "@/shared/api/gameApi";
 import { getPlayerForMove } from "@/shared/lib/goUtils";
 import { useShallow } from "zustand/react/shallow";
 
@@ -23,10 +22,8 @@ const TeacherAdviceWidget = ({
     isTeacherMode,
     currentNode,
     gameMode,
-    aiDifficulty,
     humanPlayerColor,
     isGameOver,
-    teacherVisits,
     ignoredRecommendation,
     teacherCritique,
     updateWinRate,
@@ -39,10 +36,8 @@ const TeacherAdviceWidget = ({
       isTeacherMode: s.isTeacherMode,
       currentNode: s.currentNode,
       gameMode: s.gameMode,
-      aiDifficulty: s.aiDifficulty,
       humanPlayerColor: s.humanPlayerColor,
       isGameOver: s.isGameOver,
-      teacherVisits: s.teacherVisits,
       ignoredRecommendation: s.ignoredRecommendation,
       teacherCritique: s.teacherCritique,
       updateWinRate: s.updateWinRate,
@@ -106,56 +101,37 @@ const TeacherAdviceWidget = ({
     }
   }, [aiData, currentNode.id]);
 
+  // Call lightweight synchronous /api/ai/critique endpoint (no KataGo search overhead)
   const fetchCritique = useCallback(
     async (
       userMove: { x: number; y: number },
       bestMoves: { x: number; y: number }[],
-      targetNode: HistoryNode,
+      targetNodeId: string,
       signal: AbortSignal,
     ) => {
-      if (fetchingCritiqueForNodeId.current === targetNode.id) return;
-      fetchingCritiqueForNodeId.current = targetNode.id;
+      if (fetchingCritiqueForNodeId.current === targetNodeId) return;
+      fetchingCritiqueForNodeId.current = targetNodeId;
 
       try {
         const path = getPathToNode(
           useGameStore.getState().gameTree,
-          targetNode.id,
+          targetNodeId,
         );
         if (!path || path.length < 2) return;
 
         const parentNode = path[path.length - 2];
-        const moves: ({ x: number; y: number } | null)[] = [];
-        for (let i = 1; i < path.length - 1; i++) {
-          const node = path[i];
-          moves.push(
-            node.x !== null && node.y !== null
-              ? { x: node.x, y: node.y }
-              : null,
-          );
-        }
-
-        const response = await fetchWithAuth(`${API_BASE_URL}/ai/move`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            board: parentNode.board,
-            currentPlayer: getPlayerForMove(parentNode.moveIndex, handicap),
-            isHintRequest: true,
-            aiDifficulty,
-            teacherVisits,
-            lastUserMove: userMove,
-            lastRecommendations: bestMoves,
-            moves: moves,
-            language,
-            boardSize,
-            handicap,
-          }),
+        const data = await fetchAICritique(
+          parentNode.board,
+          getPlayerForMove(parentNode.moveIndex, handicap),
+          userMove,
+          bestMoves,
           signal,
-        });
-        const data = await response.json();
+          language,
+          boardSize,
+        );
 
         if (
-          useGameStore.getState().currentNode.id === targetNode.id &&
+          useGameStore.getState().currentNode.id === targetNodeId &&
           data.critique
         ) {
           useGameStore.setState({
@@ -170,19 +146,24 @@ const TeacherAdviceWidget = ({
           console.error("Critique fetch failed", e);
         }
       } finally {
-        if (fetchingCritiqueForNodeId.current === targetNode.id) {
+        if (fetchingCritiqueForNodeId.current === targetNodeId) {
           fetchingCritiqueForNodeId.current = null;
         }
       }
     },
-    [aiDifficulty, teacherVisits, language, boardSize, handicap],
+    [language, boardSize, handicap],
   );
 
-  // Listen for move changes to determine if we should show a critique
+  // Depend on currentNode.id (not object ref) so winRate updates via Immer do not wipe teacherCritique
+  const currentNodeId = currentNode.id;
+  const currentNodeX = currentNode.x;
+  const currentNodeY = currentNode.y;
+  const currentNodeMoveIndex = currentNode.moveIndex;
+
   useEffect(() => {
     const currentState = useGameStore.getState();
 
-    if (!isTeacherMode || currentNode.id === "root") {
+    if (!isTeacherMode || currentNodeId === "root") {
       if (
         currentState.teacherCritique !== null ||
         currentState.ignoredRecommendation !== null
@@ -197,17 +178,17 @@ const TeacherAdviceWidget = ({
     }
 
     const lastMove =
-      currentNode.x !== null && currentNode.y !== null
-        ? { x: currentNode.x, y: currentNode.y }
+      currentNodeX !== null && currentNodeY !== null
+        ? { x: currentNodeX, y: currentNodeY }
         : null;
 
-    const path = getPathToNode(currentState.gameTree, currentNode.id);
+    const path = getPathToNode(currentState.gameTree, currentNodeId);
     const parentNode = path && path.length > 1 ? path[path.length - 2] : null;
     const rec = parentNode
       ? recommendationsByNodeId.current[parentNode.id]
       : null;
 
-    const moveColor = getPlayerForMove(currentNode.moveIndex - 1, handicap);
+    const moveColor = getPlayerForMove(currentNodeMoveIndex - 1, handicap);
 
     if (gameMode === "PvAI" && moveColor !== humanPlayerColor) {
       return;
@@ -231,7 +212,7 @@ const TeacherAdviceWidget = ({
         (r) => r.x === lastMove.x && r.y === lastMove.y,
       );
       if (!isFollowed) {
-        fetchCritique(lastMove, rec, currentNode, abortController.signal);
+        fetchCritique(lastMove, rec, currentNodeId, abortController.signal);
       }
     }
 
@@ -239,7 +220,10 @@ const TeacherAdviceWidget = ({
       abortController.abort();
     };
   }, [
-    currentNode,
+    currentNodeId,
+    currentNodeX,
+    currentNodeY,
+    currentNodeMoveIndex,
     isTeacherMode,
     humanPlayerColor,
     gameMode,

@@ -96,11 +96,11 @@ const ReviewPanelWidget = () => {
               )}
             </h2>
             <div className="flex gap-3 text-[10px] font-bold">
-              <span className="text-black flex items-center gap-1">
-                <div className="w-2 h-2 bg-black rounded-full" /> {t("black")}{" "}
-                {winRateBlack.toFixed(1)}%
+              <span className="text-gray-900 dark:text-gray-100 flex items-center gap-1">
+                <div className="w-2 h-2 bg-black border border-gray-500 dark:border-gray-400 rounded-full" />{" "}
+                {t("black")} {winRateBlack.toFixed(1)}%
               </span>
-              <span className="text-gray-400 flex items-center gap-1">
+              <span className="text-gray-600 dark:text-gray-300 flex items-center gap-1">
                 <div className="w-2 h-2 bg-white border border-gray-300 rounded-full" />{" "}
                 {t("white")} {winRateWhite.toFixed(1)}%
               </span>

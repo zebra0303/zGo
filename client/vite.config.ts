@@ -10,6 +10,9 @@ const __dirname = path.dirname(__filename);
 // https://vitejs.dev/config/
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, path.resolve(__dirname, ".."), "");
+  const apiPort = env.PORT || "3001";
+  const apiTarget = `http://localhost:${apiPort}`;
+
   return {
     envDir: "..",
     plugins: [
@@ -41,12 +44,17 @@ export default defineConfig(({ mode }) => {
           ],
           runtimeCaching: [
             {
-              // Never cache authentication, settings, or live AI responses in the service worker
-              urlPattern: /^\/api\/(settings|ai)\//,
+              // Use pathname matchers (full-URL regexes fail on origin prefix) and never cache auth, AI, matches, or live online APIs
+              urlPattern: ({ url }) =>
+                url.pathname.startsWith("/api/settings") ||
+                url.pathname.startsWith("/api/ai") ||
+                url.pathname.startsWith("/api/matches") ||
+                url.pathname.startsWith("/api/online") ||
+                url.pathname.startsWith("/api/health"),
               handler: "NetworkOnly",
             },
             {
-              urlPattern: /^\/api\//,
+              urlPattern: ({ url }) => url.pathname.startsWith("/api/"),
               method: "GET",
               handler: "NetworkFirst",
               options: {
@@ -65,6 +73,18 @@ export default defineConfig(({ mode }) => {
     },
     server: {
       port: parseInt(env.VITE_PORT || "5173", 10),
+      // Proxy API and WebSocket traffic to the local Express server during development
+      proxy: {
+        "/api": {
+          target: apiTarget,
+          changeOrigin: true,
+        },
+        "/ws": {
+          target: apiTarget,
+          ws: true,
+          changeOrigin: true,
+        },
+      },
     },
     build: {
       rollupOptions: {

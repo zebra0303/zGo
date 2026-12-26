@@ -59,9 +59,9 @@ export const playStoneSound = (enabled: boolean, volume: number = 0.6) => {
     return;
   }
 
-  // Resume context if suspended (browser security policy)
+  // Resume context if suspended (catch autoplay policy rejections cleanly)
   if (ctx.state === "suspended") {
-    ctx.resume();
+    void ctx.resume().catch(() => {});
   }
 
   const t = ctx.currentTime;

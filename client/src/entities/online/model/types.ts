@@ -29,7 +29,7 @@ export interface RoomInfo {
   currentPlayer: "BLACK" | "WHITE";
   undoHostUsed: boolean;
   undoGuestUsed: boolean;
-  winner: "BLACK" | "WHITE" | null;
+  winner: "BLACK" | "WHITE" | "DRAW" | null;
   resultText: string | null;
   moves: ({ x: number; y: number } | null)[];
   createdAt: string;

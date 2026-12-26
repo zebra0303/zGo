@@ -1,4 +1,5 @@
 import { WebSocket } from "ws";
+import { createMemoryRateLimiter } from "@zebra/core/server";
 import db from "../db";
 import { verifyRoomToken } from "../middleware/auth";
 import {
@@ -7,11 +8,13 @@ import {
   setPendingUndo,
   markRoomExplicitlyClosed,
   removeConnection,
+  closeRoomConnections,
   sendToOpponent,
   sendToRoom,
   sendTo,
 } from "./roomManager";
 import { applyMove, replayMoves, PlayerColor } from "../lib/goLogic";
+import { scorePositionWithKataGo } from "../katago/scoring";
 
 interface RoomRow {
   id: string;
@@ -24,6 +27,7 @@ interface RoomRow {
   undo_host_used: number;
   undo_guest_used: number;
   winner: string | null;
+  result_text: string | null;
 }
 
 interface WsMessage {
@@ -31,14 +35,52 @@ interface WsMessage {
   payload?: Record<string, unknown>;
 }
 
-const CHAT_RATE_WINDOW_MS = 10_000;
-const CHAT_RATE_MAX = 15;
+// General WS message rate limiter + dedicated chat rate limiter via @zebra/core/server
+const wsMessageLimiter = createMemoryRateLimiter({
+  windowMs: 10_000,
+  max: 40,
+});
+const wsChatLimiter = createMemoryRateLimiter({
+  windowMs: 10_000,
+  max: 15,
+});
+
+/** Dispose rate limiter cleanup timers on server shutdown. */
+export function disposeOnlineRateLimiters(): void {
+  wsMessageLimiter.dispose();
+  wsChatLimiter.dispose();
+}
+
+/**
+ * Check whether the requester has at least one own move on the board eligible to undo.
+ * - If it is the requester's turn, at least 2 moves must exist (requester's move + opponent's reply).
+ * - If it is the opponent's turn, at least 1 move must exist (requester's own last move).
+ */
+export function canRequestOnlineUndo(
+  movesLength: number,
+  isRequesterTurn: boolean,
+): boolean {
+  if (movesLength < 1) return false;
+  if (isRequesterTurn && movesLength < 2) return false;
+  return true;
+}
+
+/** Return how many trailing moves to pop when an online undo request is accepted. */
+export function getUndoRemoveCount(
+  movesLength: number,
+  isRequesterTurn: boolean,
+): number {
+  if (!canRequestOnlineUndo(movesLength, isRequesterTurn)) return 0;
+  return isRequesterTurn ? 2 : 1;
+}
+
+let socketCounter = 0;
 
 export function handleOnlineConnection(ws: WebSocket): void {
+  const socketKey = `ws-${++socketCounter}`;
   let authenticated = false;
   let roomId: string | null = null;
   let role: "host" | "guest" | null = null;
-  let chatTimestamps: number[] = [];
 
   // Prevent unhandled socket error events from crashing the Node process
   ws.on("error", (err) => {
@@ -55,9 +97,19 @@ export function handleOnlineConnection(ws: WebSocket): void {
       ws.close(4001, "Authentication timeout");
     }
   }, 10000);
+  authTimeout.unref?.();
 
   ws.on("message", (data) => {
     try {
+      // Enforce general WS rate limit across all message types
+      const rateKey = roomId && role ? `${roomId}:${role}` : socketKey;
+      if (!wsMessageLimiter.check(rateKey).allowed) {
+        return sendTo(ws, {
+          type: "error",
+          payload: { message: "Message rate limit exceeded" },
+        });
+      }
+
       let msg: WsMessage;
       try {
         msg = JSON.parse(data.toString());
@@ -105,23 +157,18 @@ export function handleOnlineConnection(ws: WebSocket): void {
           handleResign(roomId, role);
           break;
         case "chat": {
-          const now = Date.now();
-          chatTimestamps = chatTimestamps.filter(
-            (ts) => now - ts < CHAT_RATE_WINDOW_MS,
-          );
-          if (chatTimestamps.length >= CHAT_RATE_MAX) {
+          if (!wsChatLimiter.check(`${roomId}:${role}`).allowed) {
             sendTo(ws, {
               type: "error",
               payload: { message: "Chat rate limit exceeded" },
             });
             break;
           }
-          chatTimestamps.push(now);
-          handleChat(roomId, role, msg);
+          handleChat(ws, roomId, role, msg);
           break;
         }
         case "undo_request":
-          handleUndoRequest(roomId, role);
+          handleUndoRequest(ws, roomId, role);
           break;
         case "undo_response":
           handleUndoResponse(roomId, role, msg);
@@ -166,6 +213,11 @@ export function handleOnlineConnection(ws: WebSocket): void {
   });
 }
 
+function getColorForRole(room: RoomRow, role: "host" | "guest"): PlayerColor {
+  if (role === "host") return room.host_color as PlayerColor;
+  return room.host_color === "BLACK" ? "WHITE" : "BLACK";
+}
+
 function handleAuth(
   ws: WebSocket,
   msg: WsMessage,
@@ -204,15 +256,19 @@ function handleAuth(
       )
       .all(decoded.roomId);
 
+    // Include boardSize, handicap, and resultText so reconnecting clients reconstruct state accurately
     sendTo(ws, {
       type: "room_state",
       payload: {
         status: room.status,
+        boardSize: room.board_size,
+        handicap: room.handicap,
         moves: JSON.parse(room.moves),
         currentPlayer: room.current_player,
         undoHostUsed: room.undo_host_used === 1,
         undoGuestUsed: room.undo_guest_used === 1,
         winner: room.winner,
+        resultText: room.result_text,
         chat: chatRows,
       },
     });
@@ -243,12 +299,7 @@ function handleMove(
     });
   }
 
-  const myColor: PlayerColor =
-    role === "host"
-      ? (room.host_color as PlayerColor)
-      : room.host_color === "BLACK"
-        ? "WHITE"
-        : "BLACK";
+  const myColor = getColorForRole(room, role);
 
   if (room.current_player !== myColor) {
     return sendTo(ws, { type: "error", payload: { message: "Not your turn" } });
@@ -321,12 +372,7 @@ function handlePass(
     });
   }
 
-  const myColor: PlayerColor =
-    role === "host"
-      ? (room.host_color as PlayerColor)
-      : room.host_color === "BLACK"
-        ? "WHITE"
-        : "BLACK";
+  const myColor = getColorForRole(room, role);
 
   if (room.current_player !== myColor) {
     return sendTo(ws, { type: "error", payload: { message: "Not your turn" } });
@@ -351,10 +397,38 @@ function handlePass(
       type: "pass",
       payload: { color: myColor },
     });
-    sendToRoom(roomId, {
-      type: "game_over",
-      payload: { reason: "double_pass" },
-    });
+
+    // Notify clients scoring started, then compute KataGo score ONCE on server and broadcast final result
+    sendToRoom(roomId, { type: "scoring_started" });
+    void scorePositionWithKataGo(moves, room.board_size, room.handicap)
+      .then((scoreResult) => {
+        const finishedAt = new Date().toISOString();
+        db.prepare(
+          `UPDATE online_rooms SET winner = ?, result_text = ?, updated_at = ? WHERE id = ?`,
+        ).run(scoreResult.winner, scoreResult.resultText, finishedAt, roomId);
+        sendToRoom(roomId, {
+          type: "game_over",
+          payload: {
+            reason: "double_pass",
+            winner: scoreResult.winner,
+            score: scoreResult.score,
+            resultText: scoreResult.resultText,
+            deadStones: scoreResult.deadStones,
+          },
+        });
+      })
+      .catch((err) => {
+        console.warn("Server double-pass scoring failed:", err);
+        sendToRoom(roomId, {
+          type: "game_over",
+          payload: {
+            reason: "double_pass",
+            winner: null,
+            resultText: null,
+            deadStones: [],
+          },
+        });
+      });
   } else {
     db.prepare(
       `UPDATE online_rooms SET moves = ?, current_player = ?, updated_at = ? WHERE id = ?`,
@@ -376,13 +450,7 @@ function handleResign(roomId: string, role: "host" | "guest"): void {
 
   setPendingUndo(roomId, null);
 
-  const myColor: PlayerColor =
-    role === "host"
-      ? (room.host_color as PlayerColor)
-      : room.host_color === "BLACK"
-        ? "WHITE"
-        : "BLACK";
-
+  const myColor = getColorForRole(room, role);
   const winnerColor: PlayerColor = myColor === "BLACK" ? "WHITE" : "BLACK";
   const now = new Date().toISOString();
 
@@ -397,10 +465,30 @@ function handleResign(roomId: string, role: "host" | "guest"): void {
 }
 
 function handleChat(
+  ws: WebSocket,
   roomId: string,
   role: "host" | "guest",
   msg: WsMessage,
 ): void {
+  const memRoom = getRoom(roomId);
+  if (memRoom?.explicitlyClosed) {
+    return sendTo(ws, {
+      type: "error",
+      payload: { message: "Chat is closed for this room" },
+    });
+  }
+
+  // Block chat once room is finished or missing so closed rooms cannot be spammed
+  const room = db
+    .prepare(`SELECT status FROM online_rooms WHERE id = ?`)
+    .get(roomId) as { status: string } | undefined;
+  if (!room || room.status === "finished") {
+    return sendTo(ws, {
+      type: "error",
+      payload: { message: "Chat is disabled after game ends" },
+    });
+  }
+
   const message = msg.payload?.message;
   if (typeof message !== "string" || message.trim().length === 0) return;
 
@@ -417,7 +505,11 @@ function handleChat(
   });
 }
 
-function handleUndoRequest(roomId: string, role: "host" | "guest"): void {
+function handleUndoRequest(
+  ws: WebSocket,
+  roomId: string,
+  role: "host" | "guest",
+): void {
   const room = db
     .prepare(`SELECT * FROM online_rooms WHERE id = ?`)
     .get(roomId) as RoomRow | undefined;
@@ -426,6 +518,27 @@ function handleUndoRequest(roomId: string, role: "host" | "guest"): void {
 
   const used = role === "host" ? room.undo_host_used : room.undo_guest_used;
   if (used) return;
+
+  // Reject concurrent overlapping undo requests
+  const memRoom = getRoom(roomId);
+  if (memRoom?.pendingUndoBy) {
+    return sendTo(ws, {
+      type: "error",
+      payload: { message: "An undo request is already pending" },
+    });
+  }
+
+  const moves: ({ x: number; y: number } | null)[] = JSON.parse(room.moves);
+  const myColor = getColorForRole(room, role);
+  const isMyTurn = room.current_player === myColor;
+
+  // Reject undo if requester has not played a move yet
+  if (!canRequestOnlineUndo(moves.length, isMyTurn)) {
+    return sendTo(ws, {
+      type: "error",
+      payload: { message: "No move available to undo" },
+    });
+  }
 
   // Record requester in room state so handleUndoResponse can verify legitimacy
   setPendingUndo(roomId, role);
@@ -467,9 +580,11 @@ function handleUndoResponse(
   if (alreadyUsed) return;
 
   const moves: ({ x: number; y: number } | null)[] = JSON.parse(room.moves);
-  if (moves.length < 1) return;
+  const requesterColor = getColorForRole(room, requesterRole);
+  const isRequesterTurn = room.current_player === requesterColor;
+  const removeCount = getUndoRemoveCount(moves.length, isRequesterTurn);
+  if (removeCount === 0) return;
 
-  const removeCount = moves.length >= 2 ? 2 : 1;
   moves.splice(moves.length - removeCount, removeCount);
 
   const { currentPlayer } = replayMoves(moves, room.board_size, room.handicap);
@@ -501,4 +616,9 @@ function handleLeave(roomId: string, role: "host" | "guest"): void {
     type: "room_closed",
     payload: { by: role },
   });
+
+  // Close room sockets shortly after sending room_closed so clients cannot keep sockets open
+  setTimeout(() => {
+    closeRoomConnections(roomId, 4002, "Room closed");
+  }, 50).unref?.();
 }

@@ -1,5 +1,6 @@
 import { lazy, Suspense, useState, useEffect, useCallback } from "react";
 import { useGameStore } from "@/entities/match/model/store";
+import { useOnlineStore } from "@/entities/online/model/store";
 
 const BoardWidget = lazy(() => import("@/widgets/BoardWidget"));
 const SidebarWidget = lazy(() => import("@/widgets/SidebarWidget"));
@@ -57,7 +58,9 @@ export const GameLayout = () => {
       closeConfirm: s.closeConfirm,
     })),
   );
+  const myRole = useOnlineStore((s) => s.myRole);
   const isOnline = gameMode === "Online";
+  const canShowTeacher = !isOnline || (isReviewMode && myRole === "host");
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
     try {
@@ -81,7 +84,7 @@ export const GameLayout = () => {
       <main className="flex-1 flex flex-col items-center bg-gray-50 dark:bg-gray-800 p-2 md:p-4 pt-4 md:pt-10 overflow-auto min-h-0">
         <div
           className={`flex w-full max-w-5xl mx-auto justify-center ${
-            canShowAdviceSide && (!isOnline || isReviewMode)
+            canShowAdviceSide && canShowTeacher
               ? "flex-row items-start gap-4"
               : "flex-col items-center gap-2"
           }`}
@@ -90,15 +93,15 @@ export const GameLayout = () => {
             <Suspense
               fallback={
                 <div className="animate-pulse text-gray-400">
-                  Loading Board...
+                  {t("loading")}
                 </div>
               }
             >
               <BoardWidget sidebarCollapsed={sidebarCollapsed} />
             </Suspense>
           </div>
-          {/* Show teacher advice: always in offline mode, only in review for online */}
-          {(!isOnline || isReviewMode) && (
+          {/* Show teacher advice: offline modes, or online review for host only */}
+          {canShowTeacher && (
             <Suspense fallback={null}>
               <TeacherAdviceWidget sideBySide={canShowAdviceSide} />
             </Suspense>

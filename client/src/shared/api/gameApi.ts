@@ -143,6 +143,36 @@ export const fetchAIMove = async (
   }
 };
 
+// Lightweight JS tactics critique endpoint — avoids invoking KataGo for ignored-hint feedback
+export const fetchAICritique = async (
+  board: BoardState,
+  currentPlayer: string,
+  lastUserMove: { x: number; y: number },
+  lastRecommendations: { x: number; y: number }[],
+  signal?: AbortSignal,
+  language?: string,
+  boardSize?: number,
+) => {
+  try {
+    const response = await fetchWithAuth(`${API_BASE_URL}/ai/critique`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        board,
+        currentPlayer,
+        lastUserMove,
+        lastRecommendations,
+        language,
+        boardSize,
+      }),
+      signal,
+    });
+    return await handleApiResponse(response);
+  } catch (error) {
+    throw createMaskedError(error, "Failed to fetch teacher critique.");
+  }
+};
+
 export const fetchAIScore = async (
   moves: ({ x: number; y: number } | null)[],
   boardSize?: number,
@@ -278,9 +308,33 @@ export const analyzeGame = async (
   } catch (error) {
     throw createMaskedError(error, "Analysis stream interrupted.");
   } finally {
-    // Always cancel and release stream reader to prevent dangling SSE connections
-    reader.cancel().catch(() => {});
-    reader.releaseLock();
+    // Await stream cancellation before releasing lock to avoid TypeError from pending cancel requests
+    try {
+      await reader.cancel().catch(() => undefined);
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignore if lock was already released
+      }
+    }
+  }
+};
+
+export const deleteOnlineRoom = async (roomId: string, roomToken: string) => {
+  try {
+    const response = await fetchWithAuth(
+      `${API_BASE_URL}/online/rooms/${encodeURIComponent(roomId)}`,
+      {
+        method: "DELETE",
+        headers: {
+          Authorization: `Bearer ${roomToken}`,
+        },
+      },
+    );
+    return await handleApiResponse(response);
+  } catch (error) {
+    throw createMaskedError(error, "Failed to cancel online room.");
   }
 };
 

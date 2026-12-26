@@ -18,7 +18,11 @@ const OnlineBoardOverlay = () => {
   // Undo request received — show accept/reject
   if (pendingUndoRequest === "received") {
     return (
-      <div className="animate-bounce-in mb-2 px-4 py-3 bg-white/95 dark:bg-gray-800/95 backdrop-blur-sm border border-amber-300 dark:border-amber-600 rounded-xl shadow-lg">
+      <div
+        role="status"
+        aria-live="polite"
+        className="animate-bounce-in mb-2 px-4 py-3 bg-white/95 dark:bg-gray-800/95 backdrop-blur-sm border border-amber-300 dark:border-amber-600 rounded-xl shadow-lg"
+      >
         <p className="text-sm font-bold text-amber-700 dark:text-amber-300 mb-2 text-center">
           🙏 {t("online.undoRequested")}
         </p>
@@ -43,7 +47,11 @@ const OnlineBoardOverlay = () => {
   // Undo request sent — waiting
   if (pendingUndoRequest === "sent") {
     return (
-      <div className="animate-bounce-in mb-2 px-4 py-2.5 bg-white/90 dark:bg-gray-800/90 backdrop-blur-sm border border-blue-300 dark:border-blue-600 rounded-xl shadow-lg flex items-center gap-2">
+      <div
+        role="status"
+        aria-live="polite"
+        className="animate-bounce-in mb-2 px-4 py-2.5 bg-white/90 dark:bg-gray-800/90 backdrop-blur-sm border border-blue-300 dark:border-blue-600 rounded-xl shadow-lg flex items-center gap-2"
+      >
         <span className="text-xl">⏳</span>
         <span className="text-sm font-bold text-blue-600 dark:text-blue-300">
           {t("online.undoWaiting")}
@@ -55,7 +63,11 @@ const OnlineBoardOverlay = () => {
   // Scoring in progress
   if (isScoring) {
     return (
-      <div className="animate-bounce-in mb-2 px-4 py-2.5 bg-white/90 dark:bg-gray-800/90 backdrop-blur-sm border border-accent/40 rounded-xl shadow-lg flex items-center gap-2">
+      <div
+        role="status"
+        aria-live="polite"
+        className="animate-bounce-in mb-2 px-4 py-2.5 bg-white/90 dark:bg-gray-800/90 backdrop-blur-sm border border-accent/40 rounded-xl shadow-lg flex items-center gap-2"
+      >
         <span className="text-xl animate-spin">⏳</span>
         <span className="text-sm font-bold text-gray-800 dark:text-gray-100">
           {t("scoring")}
@@ -93,7 +105,11 @@ const OnlineBoardOverlay = () => {
   const entry = notifMap[notification] || { text: notification, icon: "🧑‍🏫" };
 
   return (
-    <div className="animate-bounce-in mb-2 px-4 py-2.5 bg-white/90 dark:bg-gray-800/90 backdrop-blur-sm border border-accent/40 rounded-xl shadow-lg flex items-center gap-2">
+    <div
+      role="status"
+      aria-live="polite"
+      className="animate-bounce-in mb-2 px-4 py-2.5 bg-white/90 dark:bg-gray-800/90 backdrop-blur-sm border border-accent/40 rounded-xl shadow-lg flex items-center gap-2"
+    >
       <span className="text-xl">{entry.icon}</span>
       <span className="text-sm font-bold text-gray-800 dark:text-gray-100">
         {entry.text}
@@ -105,6 +121,7 @@ const OnlineBoardOverlay = () => {
 import { useAITurn } from "@/features/board/lib/useAITurn";
 import { useGameScoring } from "@/features/board/lib/useGameScoring";
 import { restartEngine } from "@/shared/api/gameApi";
+import { useToastStore } from "@/shared/model/toastStore";
 import { RefreshCcw } from "lucide-react";
 import GameControls from "@/features/board/ui/GameControls";
 import { useShallow } from "zustand/react/shallow";
@@ -121,7 +138,10 @@ const BoardWidget = ({ sidebarCollapsed }: BoardWidgetProps) => {
       gameMode: s.gameMode,
     })),
   );
+  const myRole = useOnlineStore((s) => s.myRole);
   const isOnline = gameMode === "Online";
+  // Hide admin-only engine restart button for online guests (endpoint requires requireAdmin)
+  const canRestartEngine = !isOnline || myRole === "host";
   const [isRestarting, setIsRestarting] = useState(false);
 
   // refactor: track mount status to prevent state updates after unmount
@@ -138,8 +158,12 @@ const BoardWidget = ({ sidebarCollapsed }: BoardWidgetProps) => {
     try {
       await restartEngine();
       useGameStore.getState().forceAITurn();
+      useToastStore.getState().showToast(t("admin.engineRestarted"), "success");
     } catch (e) {
       console.error("Failed to restart engine:", e);
+      useToastStore
+        .getState()
+        .showToast(e instanceof Error ? e.message : t("error"), "error");
     } finally {
       setTimeout(() => {
         if (isMounted.current) setIsRestarting(false);
@@ -183,22 +207,24 @@ const BoardWidget = ({ sidebarCollapsed }: BoardWidgetProps) => {
             </div>
           )}
 
-          <div className="w-full flex justify-end px-2">
-            <button
-              onClick={handleRestartEngine}
-              disabled={isRestarting}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white/80 dark:bg-gray-800/80 hover:bg-white dark:hover:bg-gray-700 text-gray-600 dark:text-gray-300 border border-gray-200 dark:border-gray-700 shadow-sm transition-all text-xs font-medium
+          {canRestartEngine && (
+            <div className="w-full flex justify-end px-2">
+              <button
+                onClick={handleRestartEngine}
+                disabled={isRestarting}
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white/80 dark:bg-gray-800/80 hover:bg-white dark:hover:bg-gray-700 text-gray-600 dark:text-gray-300 border border-gray-200 dark:border-gray-700 shadow-sm transition-all text-xs font-medium
                 ${isRestarting ? "opacity-70 cursor-not-allowed" : "hover:shadow-md active:scale-95"}
               `}
-              title={t("admin.restartEngine", "KataGo 엔진 재실행")}
-            >
-              <RefreshCcw
-                size={14}
-                className={isRestarting ? "animate-spin text-accent" : ""}
-              />
-              <span>{t("admin.restartEngine", "KataGo 엔진 재실행")}</span>
-            </button>
-          </div>
+                title={t("admin.restartEngine", "KataGo 엔진 재실행")}
+              >
+                <RefreshCcw
+                  size={14}
+                  className={isRestarting ? "animate-spin text-accent" : ""}
+                />
+                <span>{t("admin.restartEngine", "KataGo 엔진 재실행")}</span>
+              </button>
+            </div>
+          )}
         </div>
       </div>
     </div>

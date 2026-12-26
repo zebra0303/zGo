@@ -2,7 +2,13 @@ import { Router, Request, Response } from "express";
 import bcrypt from "bcrypt";
 import rateLimit from "express-rate-limit";
 import db from "../db";
-import { requireAdmin, signAdminToken } from "../middleware/auth";
+import {
+  bumpAdminTokenVersion,
+  extractRequestToken,
+  requireAdmin,
+  signAdminToken,
+  verifyAdminToken,
+} from "../middleware/auth";
 
 const router = Router();
 
@@ -17,23 +23,139 @@ const authLimiter = rateLimit({
 const LOGIN_MAX_FAILURES = 5;
 const LOGIN_LOCKOUT_MS = 15 * 60 * 1000;
 const COOKIE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const MIN_PASSWORD_LENGTH = 8;
+const MAX_PASSWORD_BYTES = 72;
 
-// Strict allowlist prevents overwriting login_failure_state or arbitrary internal DB keys
-const ALLOWED_CONFIG_KEYS = new Set([
+// Strict allowlist prevents overwriting login_failure_state, token_version, or arbitrary internal DB keys
+export const ALLOWED_CONFIG_KEYS = new Set([
   "language",
   "theme",
   "primary_color",
   "font_family",
-  "ai_delay_ms",
+  "ai_move_delay",
+  "ai_visits_multiplier",
   "ai_temp_multiplier",
   "default_board_size",
 ]);
 
-function setAdminCookie(res: Response): void {
-  const token = signAdminToken();
+export const ALLOWED_FONTS = new Set([
+  'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif',
+  "'Pretendard', sans-serif",
+  "'NanumSquareNeo', sans-serif",
+  "'Noto Sans KR', sans-serif",
+  "'Nanum Myeongjo', serif",
+]);
+
+/** Validate and normalize a single allowlisted setting value before writing to SQLite. */
+export function validateConfigEntry(
+  key: string,
+  value: unknown,
+): { valid: true; normalized: string } | { valid: false; error: string } {
+  if (!ALLOWED_CONFIG_KEYS.has(key)) {
+    return { valid: false, error: `Disallowed setting key: ${key}` };
+  }
+
+  switch (key) {
+    case "language":
+      if (value === "ko" || value === "en") {
+        return { valid: true, normalized: value };
+      }
+      return { valid: false, error: "language must be 'ko' or 'en'" };
+
+    case "theme":
+      if (value === "light" || value === "dark") {
+        return { valid: true, normalized: value };
+      }
+      return { valid: false, error: "theme must be 'light' or 'dark'" };
+
+    case "primary_color":
+      if (typeof value === "string" && /^#[0-9a-fA-F]{6}$/.test(value)) {
+        return { valid: true, normalized: value };
+      }
+      return {
+        valid: false,
+        error: "primary_color must be a 6-digit hex color",
+      };
+
+    case "font_family":
+      if (typeof value === "string" && ALLOWED_FONTS.has(value)) {
+        return { valid: true, normalized: value };
+      }
+      return { valid: false, error: "font_family is not in the allowlist" };
+
+    case "ai_move_delay": {
+      const parsed = typeof value === "number" ? value : Number(value);
+      if (
+        !Number.isFinite(parsed) ||
+        !Number.isInteger(parsed) ||
+        parsed < 0 ||
+        parsed > 10_000
+      ) {
+        return {
+          valid: false,
+          error: "ai_move_delay must be an integer between 0 and 10000",
+        };
+      }
+      return { valid: true, normalized: String(parsed) };
+    }
+
+    case "ai_visits_multiplier":
+    case "ai_temp_multiplier": {
+      const parsed = typeof value === "number" ? value : Number(value);
+      if (!Number.isFinite(parsed) || parsed < 0.1 || parsed > 5.0) {
+        return {
+          valid: false,
+          error: `${key} must be a number between 0.1 and 5.0`,
+        };
+      }
+      return { valid: true, normalized: String(parsed) };
+    }
+
+    case "default_board_size": {
+      const parsed = typeof value === "number" ? value : Number(value);
+      if (
+        !Number.isFinite(parsed) ||
+        !Number.isInteger(parsed) ||
+        parsed < 5 ||
+        parsed > 19
+      ) {
+        return {
+          valid: false,
+          error: "default_board_size must be an integer between 5 and 19",
+        };
+      }
+      return { valid: true, normalized: String(parsed) };
+    }
+
+    default:
+      return { valid: false, error: `Unsupported setting key: ${key}` };
+  }
+}
+
+/** Validate admin password length (min 8 chars, max 72 UTF-8 bytes for bcrypt). */
+export function validatePasswordStrength(password: unknown): string | null {
+  if (typeof password !== "string" || password.length < MIN_PASSWORD_LENGTH) {
+    return `Password must be at least ${MIN_PASSWORD_LENGTH} characters`;
+  }
+  if (Buffer.byteLength(password, "utf8") > MAX_PASSWORD_BYTES) {
+    return `Password must not exceed ${MAX_PASSWORD_BYTES} bytes`;
+  }
+  return null;
+}
+
+/** Honor COOKIE_SECURE=false override for non-TLS staging/localhost while defaulting secure in production. */
+export function isCookieSecure(): boolean {
+  return (
+    process.env.COOKIE_SECURE !== "false" &&
+    process.env.NODE_ENV === "production"
+  );
+}
+
+function setAdminCookie(res: Response, tokenVersion?: number): void {
+  const token = signAdminToken(tokenVersion);
   res.cookie("admin_token", token, {
     httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
+    secure: isCookieSecure(),
     sameSite: "strict",
     maxAge: COOKIE_MAX_AGE_MS,
   });
@@ -107,28 +229,31 @@ router.get("/status", (_req: Request, res: Response) => {
   }
 });
 
-// 2. Initial password setup
+// 2. Initial password setup (atomic INSERT OR IGNORE prevents concurrent setup race)
 router.post("/setup", authLimiter, async (req: Request, res: Response) => {
   const { password } = req.body ?? {};
-  if (typeof password !== "string" || password.length < 4) {
-    return res
-      .status(400)
-      .json({ error: "Password must be at least 4 characters" });
+  const passwordError = validatePasswordStrength(password);
+  if (passwordError) {
+    return res.status(400).json({ error: passwordError });
   }
 
   try {
-    const row = db
-      .prepare("SELECT value FROM system_settings WHERE key = 'admin_password'")
-      .get() as { value: string } | undefined;
-    if (row) return res.status(400).json({ error: "Admin already set up" });
+    const hash = await bcrypt.hash(password as string, 10);
+    const result = db
+      .prepare(
+        "INSERT OR IGNORE INTO system_settings (key, value) VALUES ('admin_password', ?)",
+      )
+      .run(hash);
 
-    const hash = await bcrypt.hash(password, 10);
-    db.prepare(
-      "INSERT INTO system_settings (key, value) VALUES ('admin_password', ?)",
-    ).run(hash);
+    if (result.changes !== 1) {
+      return res.status(400).json({ error: "Admin already set up" });
+    }
 
     db.prepare(
       "INSERT OR IGNORE INTO system_settings (key, value) VALUES ('language', 'ko')",
+    ).run();
+    db.prepare(
+      "INSERT OR IGNORE INTO system_settings (key, value) VALUES ('token_version', '1')",
     ).run();
 
     setAdminCookie(res);
@@ -143,6 +268,9 @@ router.post("/login", authLimiter, async (req: Request, res: Response) => {
   const { password } = req.body ?? {};
   if (typeof password !== "string" || !password) {
     return res.status(400).json({ error: "Password is required" });
+  }
+  if (Buffer.byteLength(password, "utf8") > MAX_PASSWORD_BYTES) {
+    return res.status(401).json({ error: "Incorrect password." });
   }
 
   try {
@@ -188,7 +316,7 @@ router.post("/refresh", requireAdmin, (_req: Request, res: Response) => {
   res.json({ message: "Token refreshed successfully" });
 });
 
-// 5. Change password
+// 5. Change password (bumps token_version to revoke all other sessions)
 router.put(
   "/password",
   requireAdmin,
@@ -203,10 +331,9 @@ router.put(
         .status(400)
         .json({ error: "Current password and new password are required" });
     }
-    if (newPassword.length < 4) {
-      return res
-        .status(400)
-        .json({ error: "New password must be at least 4 characters" });
+    const passwordError = validatePasswordStrength(newPassword);
+    if (passwordError) {
+      return res.status(400).json({ error: passwordError });
     }
 
     try {
@@ -223,11 +350,14 @@ router.put(
       }
 
       const hash = await bcrypt.hash(newPassword, 10);
-      db.prepare(
-        "UPDATE system_settings SET value = ? WHERE key = 'admin_password'",
-      ).run(hash);
+      const nextVersion = db.transaction(() => {
+        db.prepare(
+          "UPDATE system_settings SET value = ? WHERE key = 'admin_password'",
+        ).run(hash);
+        return bumpAdminTokenVersion();
+      })();
 
-      setAdminCookie(res);
+      setAdminCookie(res, nextVersion);
       res.json({ message: "Password changed successfully" });
     } catch {
       res.status(500).json({ error: "Failed to change password" });
@@ -235,11 +365,20 @@ router.put(
   },
 );
 
-// 5-2. Logout
-router.post("/logout", (_req: Request, res: Response) => {
+// 5-2. Logout (revokes active admin JWTs when called with a valid admin token)
+router.post("/logout", (req: Request, res: Response) => {
+  const token = extractRequestToken(req);
+  if (token) {
+    try {
+      verifyAdminToken(token);
+      bumpAdminTokenVersion();
+    } catch {
+      // Ignore invalid/expired token on logout while still clearing cookie
+    }
+  }
   res.clearCookie("admin_token", {
     httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
+    secure: isCookieSecure(),
     sameSite: "strict",
   });
   res.json({ message: "Logged out" });
@@ -267,18 +406,27 @@ router.get("/config", (_req: Request, res: Response) => {
   }
 });
 
-// 7. Update config (admin only, strict allowlist)
+// 7. Update config (admin only, strict allowlist + per-key value validation)
 router.put("/config", requireAdmin, (req: Request, res: Response) => {
   const updates = req.body;
   if (!updates || typeof updates !== "object" || Array.isArray(updates)) {
     return res.status(400).json({ error: "Invalid settings payload" });
   }
 
-  const entries = Object.entries(updates as Record<string, unknown>).filter(
+  const rawEntries = Object.entries(updates as Record<string, unknown>).filter(
     ([key]) => ALLOWED_CONFIG_KEYS.has(key),
   );
-  if (entries.length === 0) {
+  if (rawEntries.length === 0) {
     return res.json({ message: "No updates provided" });
+  }
+
+  const validatedEntries: [string, string][] = [];
+  for (const [key, value] of rawEntries) {
+    const check = validateConfigEntry(key, value);
+    if (!check.valid) {
+      return res.status(400).json({ error: check.error });
+    }
+    validatedEntries.push([key, check.normalized]);
   }
 
   try {
@@ -287,12 +435,12 @@ router.put("/config", requireAdmin, (req: Request, res: Response) => {
       ON CONFLICT(key) DO UPDATE SET value = excluded.value
     `);
 
-    const upsertMany = db.transaction((items: [string, unknown][]) => {
+    const upsertMany = db.transaction((items: [string, string][]) => {
       for (const [key, value] of items) {
-        stmt.run(key, String(value ?? ""));
+        stmt.run(key, value);
       }
     });
-    upsertMany(entries);
+    upsertMany(validatedEntries);
 
     res.json({ message: "Settings updated successfully" });
   } catch {

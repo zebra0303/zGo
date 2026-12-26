@@ -67,7 +67,7 @@ const GameStatusPanel = ({ saveStatus, onSaveMatch }: GameStatusPanelProps) => {
           {currentNode.children.length === 0 &&
             currentNode.id !== "root" &&
             (gameResultText || isScoring) && (
-              <div className="text-sm font-extrabold text-amber-900 bg-amber-100/50 rounded p-1.5 text-center">
+              <div className="text-sm font-extrabold text-amber-900 dark:text-amber-100 bg-amber-100/50 dark:bg-amber-900/40 rounded p-1.5 text-center">
                 {isScoring
                   ? t("resultScoring")
                   : t("result", {
@@ -117,15 +117,17 @@ const GameStatusPanel = ({ saveStatus, onSaveMatch }: GameStatusPanelProps) => {
       <div className="bg-red-50 dark:bg-red-900/20 text-red-800 dark:text-red-200 p-4 rounded-xl mb-4 shadow-inner text-center font-bold text-lg border border-red-200 dark:border-red-800">
         <div className="mb-2">{t("gameOver")}</div>
         {gameResultText ? (
-          <div className="text-xl text-red-600 mb-3 drop-shadow-sm font-extrabold">
+          <div className="text-xl text-red-600 dark:text-red-400 mb-3 drop-shadow-sm font-extrabold">
             {formatGameResultText(gameResultText, t)}
           </div>
         ) : isScoring ? (
-          <div className="text-sm text-gray-500 mb-3">{t("scoring")}</div>
+          <div className="text-sm text-gray-600 dark:text-gray-300 mb-3">
+            {t("scoring")}
+          </div>
         ) : null}
-        <div className="text-xs mb-3 flex justify-center gap-4 text-gray-600 font-medium">
+        <div className="text-xs mb-3 flex justify-center gap-4 text-gray-600 dark:text-gray-300 font-medium">
           <span className="flex items-center gap-1.5">
-            <div className="w-2.5 h-2.5 rounded-full bg-black"></div>{" "}
+            <div className="w-2.5 h-2.5 rounded-full bg-black border border-gray-500"></div>{" "}
             {t("capturedBlack", { count: capturedByBlack })}
           </span>
           <span className="flex items-center gap-1.5">
@@ -134,8 +136,8 @@ const GameStatusPanel = ({ saveStatus, onSaveMatch }: GameStatusPanelProps) => {
           </span>
         </div>
         {deadStones && deadStones.length > 0 && (
-          <div className="text-[10px] text-red-500 font-bold mb-2 animate-pulse">
-            ⚠️ {deadStones.length} dead stones identified on board
+          <div className="text-[10px] text-red-600 dark:text-red-400 font-bold mb-2 animate-pulse">
+            ⚠️ {t("deadStonesIdentified", { count: deadStones.length })}
           </div>
         )}
         <button

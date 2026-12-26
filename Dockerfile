@@ -62,4 +62,4 @@ WORKDIR /app/server
 
 EXPOSE 3001
 
-CMD ["sh", "-c", "if [ ! -f /app/server/katago/katago-model.bin.gz ]; then wget -q https://katagoarchive.org/g170/neuralnets/g170e-b10c128-s1141046784-d204142634.bin.gz -O /app/server/katago/katago-model.bin.gz; fi && node dist/index.js"]
+CMD ["sh", "-c", "if [ ! -f /app/server/katago/katago-model.bin.gz ]; then wget -q https://katagoarchive.org/g170/neuralnets/g170e-b10c128-s1141046784-d204142634.bin.gz -O /app/server/katago/katago-model.bin.gz; fi && exec node dist/index.js"]

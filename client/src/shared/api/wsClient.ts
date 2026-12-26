@@ -7,8 +7,7 @@ let ws: WebSocket | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let messageHandler: MessageHandler | null = null;
 let statusHandler:
-  | ((status: "disconnected" | "connecting" | "connected") => void)
-  | null = null;
+  ((status: "disconnected" | "connecting" | "connected") => void) | null = null;
 
 // Connection params for reconnection
 let currentUrl: string | null = null;

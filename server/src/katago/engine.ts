@@ -3,15 +3,23 @@ import path from "path";
 
 interface CommandTask {
   command: string;
+  timeoutMs: number;
+  timeout?: ReturnType<typeof setTimeout>;
   resolve: (val: string) => void;
   reject: (err: Error) => void;
   pending: boolean;
 }
 
-interface MoveRecommendation {
+export interface MoveRecommendation {
   move: string;
   winrate: number;
   visits: number;
+}
+
+export interface StderrParseState {
+  isReady: boolean;
+  winRate: number;
+  recommendations: MoveRecommendation[];
 }
 
 // KataGo engine state
@@ -29,12 +37,73 @@ let currentBoardSize: number | null = null;
 let currentHandicap: number | null = null;
 let currentMoves: string[] = [];
 
+// Crash backoff & circuit breaker state to prevent tight restart loops
+let consecutiveRapidCrashes = 0;
+let lastStartTimestamp = 0;
+const BASE_RESTART_DELAY_MS = 3_000;
+const MAX_RESTART_DELAY_MS = 60_000;
+const RAPID_CRASH_WINDOW_MS = 30_000;
+const MAX_CONSECUTIVE_RAPID_CRASHES = 5;
+const DEFAULT_COMMAND_TIMEOUT_MS = 60_000;
+
 // API queue state
 const apiRequestQueue: { execute: () => Promise<void> }[] = [];
 let isProcessingApiQueue = false;
 let processedApiCount = 0;
 const MAX_API_CALLS_BEFORE_RESTART = 500;
 const MAX_API_QUEUE_SIZE = 50;
+
+/**
+ * Parse a single trimmed KataGo stderr line into readiness, root winrate, and move recommendations.
+ * Updates winRate ONLY from explicit winrate lines or root search tree lines (never candidate move lines).
+ */
+export function parseKataGoStderrLine(
+  line: string,
+  state: StderrParseState,
+): { becameReady: boolean } {
+  const output = line.trim();
+  let becameReady = false;
+
+  if (!state.isReady && output.includes("GTP ready")) {
+    state.isReady = true;
+    becameReady = true;
+  }
+
+  const winrateMatch = output.match(/winrate\s*[:=]?\s*([0-9.]+)/i);
+  if (winrateMatch) {
+    const raw = parseFloat(winrateMatch[1]);
+    // Normalize both 0..1 and 0..100 formats and clamp safely
+    const pct = raw <= 1 ? raw * 100 : raw;
+    state.winRate = Math.min(Math.max(pct, 0), 100);
+  }
+
+  // Only match the root search line (`: T ... W ...`); ignore candidate lines so worst move doesn't overwrite root winrate
+  const rootTreeMatch = output.match(
+    /^:\s*T\s+[-+0-9.a-z]+\s+W\s+([-+]?[0-9.]+)([c]?)/i,
+  );
+  if (rootTreeMatch) {
+    state.recommendations = [];
+    let utility = parseFloat(rootTreeMatch[1]);
+    if (rootTreeMatch[2] === "c") utility /= 100;
+    state.winRate = Math.min(Math.max(((utility + 1) / 2) * 100, 0), 100);
+  }
+
+  const moveTreeMatch = output.match(
+    /^([A-Z][0-9]{1,2})\s*:\s*T\s+.*?\s+W\s+([-+]?[0-9.]+)([c]?).*?\sN\s+(\d+)/i,
+  );
+  if (moveTreeMatch) {
+    let utility = parseFloat(moveTreeMatch[2]);
+    if (moveTreeMatch[3] === "c") utility /= 100;
+    const winrate = Math.min(Math.max(((utility + 1) / 2) * 100, 0), 100);
+    state.recommendations.push({
+      move: moveTreeMatch[1],
+      winrate,
+      visits: parseInt(moveTreeMatch[4], 10),
+    });
+  }
+
+  return { becameReady };
+}
 
 export const getEngineState = () => ({
   get isReady() {
@@ -79,6 +148,10 @@ const rejectAllPendingCommands = (reason: string) => {
   const pending = commandQueue.splice(0, commandQueue.length);
   isProcessingQueue = false;
   for (const task of pending) {
+    if (task.timeout) {
+      clearTimeout(task.timeout);
+      task.timeout = undefined;
+    }
     task.reject(new Error(reason));
   }
 };
@@ -95,9 +168,29 @@ const processNextCommand = () => {
   if (task.pending) return;
   isProcessingQueue = true;
   task.pending = true;
+
+  // Start per-command timeout only when the command is actually written to KataGo stdin
+  task.timeout = setTimeout(() => {
+    const index = commandQueue.indexOf(task);
+    if (index !== -1) {
+      commandQueue.splice(index, 1);
+      isProcessingQueue = false;
+      console.error(
+        `GTP command timeout: ${task.command}. Restarting engine...`,
+      );
+      startKataGo({ isAutoRestart: true });
+      task.reject(new Error(`GTP command timeout: ${task.command}`));
+    }
+  }, task.timeoutMs);
+  task.timeout.unref?.();
+
   try {
     katagoProcess.stdin.write(`${task.command}\n`);
   } catch (err) {
+    if (task.timeout) {
+      clearTimeout(task.timeout);
+      task.timeout = undefined;
+    }
     commandQueue.shift();
     isProcessingQueue = false;
     task.reject(
@@ -133,8 +226,12 @@ export const stopKataGo = () => {
   }
 };
 
-export const startKataGo = () => {
+export const startKataGo = (options?: { isAutoRestart?: boolean }) => {
   isShuttingDown = false;
+  if (!options?.isAutoRestart) {
+    // Manual startup or restart resets crash circuit breaker
+    consecutiveRapidCrashes = 0;
+  }
   if (restartTimer) {
     clearTimeout(restartTimer);
     restartTimer = null;
@@ -153,6 +250,7 @@ export const startKataGo = () => {
   const configPath = path.join(__dirname, "../../katago/gtp_config.cfg");
 
   console.log("Starting KataGo Engine...");
+  lastStartTimestamp = Date.now();
   const proc = spawn("katago", [
     "gtp",
     "-model",
@@ -192,6 +290,10 @@ export const startKataGo = () => {
         .replace(/^\s+/, "");
       if (commandQueue.length > 0 && commandQueue[0].pending) {
         const task = commandQueue.shift()!;
+        if (task.timeout) {
+          clearTimeout(task.timeout);
+          task.timeout = undefined;
+        }
         if (response.startsWith("="))
           task.resolve(response.substring(1).trim());
         else task.reject(new Error(`GTP Error: ${response}`));
@@ -208,52 +310,19 @@ export const startKataGo = () => {
     stderrBuffer += data.toString();
     const lines = stderrBuffer.split("\n");
     stderrBuffer = lines.pop() || "";
+    const parseState: StderrParseState = {
+      isReady: isKatagoReady,
+      winRate: latestWinRate,
+      recommendations: currentMultiRecommendations,
+    };
     for (const line of lines) {
-      const output = line.trim();
-      if (!isKatagoReady && output.includes("GTP ready")) {
+      const { becameReady } = parseKataGoStderrLine(line, parseState);
+      isKatagoReady = parseState.isReady;
+      latestWinRate = parseState.winRate;
+      currentMultiRecommendations = parseState.recommendations;
+      if (becameReady) {
         console.log("KataGo Engine is fully loaded and ready.");
-        isKatagoReady = true;
         processNextCommand();
-      }
-      const winrateMatch = output.match(/winrate\s*[:=]?\s*([0-9.]+)/i);
-      if (winrateMatch) {
-        const raw = parseFloat(winrateMatch[1]);
-        // Normalize both 0..1 and 0..100 formats and clamp safely
-        const pct = raw <= 1 ? raw * 100 : raw;
-        latestWinRate = Math.min(Math.max(pct, 0), 100);
-      }
-
-      const rootTreeMatch = output.match(
-        /^:\s*T\s+[-+0-9.a-z]+\s+W\s+([-+]?[0-9.]+)([c]?)/i,
-      );
-      if (rootTreeMatch) {
-        currentMultiRecommendations = [];
-        let utility = parseFloat(rootTreeMatch[1]);
-        if (rootTreeMatch[2] === "c") utility /= 100;
-        latestWinRate = Math.min(Math.max(((utility + 1) / 2) * 100, 0), 100);
-      } else {
-        const treeMatch = output.match(
-          /:\s*T\s+[-+0-9.a-z]+\s+W\s+([-+]?[0-9.]+)([c]?)/i,
-        );
-        if (treeMatch) {
-          let utility = parseFloat(treeMatch[1]);
-          if (treeMatch[2] === "c") utility /= 100;
-          latestWinRate = Math.min(Math.max(((utility + 1) / 2) * 100, 0), 100);
-        }
-      }
-
-      const moveTreeMatch = output.match(
-        /^([A-Z][0-9]{1,2})\s*:\s*T\s+.*?\s+W\s+([-+]?[0-9.]+)([c]?).*?\sN\s+(\d+)/i,
-      );
-      if (moveTreeMatch) {
-        let utility = parseFloat(moveTreeMatch[2]);
-        if (moveTreeMatch[3] === "c") utility /= 100;
-        const winrate = Math.min(Math.max(((utility + 1) / 2) * 100, 0), 100);
-        currentMultiRecommendations.push({
-          move: moveTreeMatch[1],
-          winrate,
-          visits: parseInt(moveTreeMatch[4], 10),
-        });
       }
     }
   });
@@ -268,44 +337,64 @@ export const startKataGo = () => {
     }
     rejectAllPendingCommands("KataGo process exited unexpectedly.");
 
-    // Auto-recover from unexpected crashes unless shutting down intentionally
+    // Auto-recover with exponential backoff and a rapid-crash circuit breaker
     if (!isShuttingDown) {
+      const uptimeMs = Date.now() - lastStartTimestamp;
+      if (uptimeMs < RAPID_CRASH_WINDOW_MS) {
+        consecutiveRapidCrashes += 1;
+      } else {
+        consecutiveRapidCrashes = 1;
+      }
+
+      if (consecutiveRapidCrashes > MAX_CONSECUTIVE_RAPID_CRASHES) {
+        console.error(
+          `KataGo crashed ${consecutiveRapidCrashes} times rapidly; halting auto-restart until manual restart.`,
+        );
+        return;
+      }
+
+      const backoffMs = Math.min(
+        BASE_RESTART_DELAY_MS * Math.pow(2, consecutiveRapidCrashes - 1),
+        MAX_RESTART_DELAY_MS,
+      );
+      console.warn(
+        `Scheduling KataGo restart in ${backoffMs}ms (attempt ${consecutiveRapidCrashes}/${MAX_CONSECUTIVE_RAPID_CRASHES})`,
+      );
       restartTimer = setTimeout(() => {
         restartTimer = null;
         if (!isShuttingDown && !katagoProcess) {
-          startKataGo();
+          startKataGo({ isAutoRestart: true });
         }
-      }, 3000);
+      }, backoffMs);
+      restartTimer.unref?.();
     }
   });
 };
 
-export const sendCommand = (command: string): Promise<string> => {
+export const sendCommand = (
+  command: string,
+  timeoutMs = DEFAULT_COMMAND_TIMEOUT_MS,
+): Promise<string> => {
   return new Promise((resolve, reject) => {
     const task: CommandTask = {
       command,
+      timeoutMs,
       resolve: (val) => {
-        clearTimeout(timeout);
+        if (task.timeout) {
+          clearTimeout(task.timeout);
+          task.timeout = undefined;
+        }
         resolve(val);
       },
       reject: (err) => {
-        clearTimeout(timeout);
+        if (task.timeout) {
+          clearTimeout(task.timeout);
+          task.timeout = undefined;
+        }
         reject(err);
       },
       pending: false,
     };
-
-    // Match by task object identity rather than command string to avoid removing duplicates
-    const timeout = setTimeout(() => {
-      const index = commandQueue.indexOf(task);
-      if (index !== -1) {
-        commandQueue.splice(index, 1);
-        isProcessingQueue = false;
-        console.error(`GTP command timeout: ${command}. Restarting engine...`);
-        startKataGo();
-        reject(new Error(`GTP command timeout: ${command}`));
-      }
-    }, 60000);
 
     commandQueue.push(task);
     if (!isProcessingQueue) processNextCommand();

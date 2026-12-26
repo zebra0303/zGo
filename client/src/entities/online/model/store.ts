@@ -19,12 +19,16 @@ import {
   playChatReceiveSound,
 } from "@/shared/lib/sound";
 import {
+  API_BASE_URL as API_BASE,
   saveMatch,
   fetchAIScore,
   fetchWithAuth,
   setOnlineRoomToken,
 } from "@/shared/api/gameApi";
+import { useToastStore } from "@/shared/model/toastStore";
+import i18n from "@/shared/config/i18n";
 import { PlayerColor } from "@/shared/types/board";
+import { obfuscate, deobfuscate } from "@zebra/core";
 
 interface OnlineState {
   // Connection
@@ -62,8 +66,8 @@ interface OnlineState {
   ) => Promise<void>;
   connectWs: (roomId: string, roomToken: string) => void;
   disconnectWs: () => void;
-  sendMove: (x: number, y: number) => void;
-  sendPass: () => void;
+  sendMove: (x: number, y: number) => boolean;
+  sendPass: () => boolean;
   sendResign: () => void;
   sendLeave: () => void;
   sendChat: (message: string) => void;
@@ -74,9 +78,6 @@ interface OnlineState {
   restoreSession: () => boolean;
   reset: (delayDisconnectMs?: number) => void;
 }
-
-import { API_BASE_URL as API_BASE } from "@/shared/api/gameApi";
-import { obfuscate, deobfuscate } from "@zebra/core";
 
 // Session persistence helpers
 const SESSION_KEY = "zgo_online_session";
@@ -141,6 +142,40 @@ function scheduleNotificationClear(ms = 3000): void {
     notificationTimerId = null;
     useOnlineStore.getState().setNotification(null);
   }, ms);
+}
+
+/** Compare two move sequences element-by-element (not just by length). */
+function movesEqual(
+  a: ({ x: number; y: number } | null)[],
+  b: ({ x: number; y: number } | null)[],
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const m1 = a[i];
+    const m2 = b[i];
+    if (m1 === null && m2 === null) continue;
+    if (m1 === null || m2 === null) return false;
+    if (m1.x !== m2.x || m1.y !== m2.y) return false;
+  }
+  return true;
+}
+
+/** Replay a server move list onto the local game store cleanly. */
+function replayMovesIntoGameStore(
+  moves: ({ x: number; y: number } | null)[],
+  boardSize: number,
+  handicap: number,
+): void {
+  const gameStore = useGameStore.getState();
+  gameStore.setGameConfig({ gameMode: "Online", boardSize, handicap });
+  gameStore.resetGame();
+  for (const move of moves) {
+    if (move === null) {
+      gameStore.passTurn();
+    } else {
+      gameStore.placeStone(move.x, move.y);
+    }
+  }
 }
 
 const initialState = {
@@ -246,15 +281,37 @@ export const useOnlineStore = create<OnlineState>((set, get) => ({
     set({ connectionStatus: "disconnected" });
   },
 
+  // Gate outbound gameplay frames on active connection so disconnected optimistic moves cannot desync
   sendMove: (x, y) => {
+    if (get().connectionStatus !== "connected") {
+      useToastStore.getState().showToast(
+        i18n.t("online.notConnected", {
+          defaultValue: "Not connected to the server.",
+        }),
+        "warning",
+      );
+      return false;
+    }
     wsClient.send("move", { x, y });
+    return true;
   },
 
   sendPass: () => {
+    if (get().connectionStatus !== "connected") {
+      useToastStore.getState().showToast(
+        i18n.t("online.notConnected", {
+          defaultValue: "Not connected to the server.",
+        }),
+        "warning",
+      );
+      return false;
+    }
     wsClient.send("pass");
+    return true;
   },
 
   sendResign: () => {
+    if (get().connectionStatus !== "connected") return;
     wsClient.send("resign");
   },
 
@@ -263,10 +320,12 @@ export const useOnlineStore = create<OnlineState>((set, get) => ({
   },
 
   sendChat: (message) => {
+    if (get().connectionStatus !== "connected") return;
     wsClient.send("chat", { message });
   },
 
   requestUndo: () => {
+    if (get().connectionStatus !== "connected") return;
     wsClient.send("undo_request");
     set({ pendingUndoRequest: "sent" });
   },
@@ -318,7 +377,10 @@ function getMovesFromTree(): ({ x: number; y: number } | null)[] {
 }
 
 // Helper: enter review mode with current game state and auto-analyze
-function enterReviewMode(winner?: PlayerColor): void {
+function enterReviewMode(
+  winner?: PlayerColor | "DRAW" | null,
+  precomputedDeadStones?: { x: number; y: number }[] | null,
+): void {
   if (reviewTimerId) clearTimeout(reviewTimerId);
   reviewTimerId = setTimeout(() => {
     reviewTimerId = null;
@@ -344,51 +406,80 @@ function enterReviewMode(winner?: PlayerColor): void {
       gs.gameResultText || undefined,
       gs.boardSize,
       gs.handicap,
-      winner,
+      winner ?? null,
       reviewChat,
     );
-    // Auto-trigger win rate analysis
+
+    // Reuse server-computed dead stones if available so both players don't hammer /api/ai/score
+    if (precomputedDeadStones !== undefined) {
+      useGameStore.getState().setDeadStones(precomputedDeadStones);
+    } else {
+      fetchAIScore(moves, gs.boardSize, gs.handicap)
+        .then((data) => {
+          if (data.deadStones) {
+            useGameStore.getState().setDeadStones(data.deadStones);
+          }
+        })
+        .catch(() => {});
+    }
+
+    // Auto-trigger win rate analysis once for the host; guests rely on room token rate limits if needed
     startReviewAnalysis();
-    // Fetch dead stones for the final position
-    fetchAIScore(moves, gs.boardSize, gs.handicap)
-      .then((data) => {
-        if (data.deadStones) {
-          useGameStore.getState().setDeadStones(data.deadStones);
-        }
-      })
-      .catch(() => {});
   }, 1500);
 }
 
-// Helper: save match and enter review mode (for resign / opponent-left)
+// Helper: save match (host/admin only to avoid guest 401) and enter review mode
 function autoSaveAndReview(
   myColor: PlayerColor | null,
-  winner: PlayerColor | undefined,
+  winner: PlayerColor | "DRAW" | null | undefined,
+  precomputedDeadStones?: { x: number; y: number }[] | null,
 ): void {
   const gs = useGameStore.getState();
   const os = useOnlineStore.getState();
   const moves = getMovesFromTree();
-  saveMatch({
-    mode: "Online",
-    aiDifficulty: null,
-    humanColor: myColor,
-    winner: winner ?? null,
-    sgfData: JSON.stringify({
-      moves: [null, ...moves],
-      resultText: gs.gameResultText || undefined,
-      resultWinner: winner,
-      boardSize: gs.boardSize,
-      handicap: gs.handicap,
-      // Include chat and player info for review
-      chat: os.chatMessages,
-      hostNickname: os.roomInfo?.hostNickname,
-      hostCharacter: os.roomInfo?.hostCharacter,
-      guestNickname: os.roomInfo?.guestNickname,
-      guestCharacter: os.roomInfo?.guestCharacter,
-    }),
-  }).catch(() => {});
 
-  enterReviewMode(winner);
+  // Only host holds admin session cookie required by POST /api/matches
+  if (os.myRole === "host") {
+    saveMatch({
+      mode: "Online",
+      aiDifficulty: null,
+      humanColor: myColor,
+      winner: winner ?? null,
+      sgfData: JSON.stringify({
+        moves: [null, ...moves],
+        resultText: gs.gameResultText || undefined,
+        resultWinner: winner ?? null,
+        boardSize: gs.boardSize,
+        handicap: gs.handicap,
+        chat: os.chatMessages,
+        hostNickname: os.roomInfo?.hostNickname,
+        hostCharacter: os.roomInfo?.hostCharacter,
+        guestNickname: os.roomInfo?.guestNickname,
+        guestCharacter: os.roomInfo?.guestCharacter,
+      }),
+    }).catch(() => {});
+  }
+
+  enterReviewMode(winner ?? null, precomputedDeadStones);
+}
+
+// Resync room moves from HTTP endpoint when a WS error rejects an optimistic move
+async function resyncRoomFromServer(
+  roomId: string,
+  set: (partial: Partial<OnlineState>) => void,
+): Promise<void> {
+  try {
+    const res = await fetchWithAuth(`${API_BASE}/online/rooms/${roomId}`);
+    if (!res.ok) return;
+    const info = (await res.json()) as RoomInfo;
+    set({ roomInfo: info, pendingUndoRequest: null });
+    const localMoves = getMovesFromTree();
+    if (!movesEqual(info.moves, localMoves)) {
+      replayMovesIntoGameStore(info.moves, info.boardSize, info.handicap);
+    }
+  } catch {
+    // Ignore resync network failures
+  }
 }
 
 // Handle incoming WebSocket messages
@@ -402,48 +493,83 @@ function handleWsMessage(
   switch (msg.type) {
     case "room_state": {
       const p = msg.payload!;
-      if (p.chat) {
-        set({ chatMessages: p.chat as ChatMessage[] });
+      const chatList = Array.isArray(p.chat)
+        ? (p.chat as ChatMessage[])
+        : useOnlineStore.getState().chatMessages;
+      if (Array.isArray(p.chat)) {
+        set({ chatMessages: chatList });
       }
-      // Reconcile server moves on reconnect so moves played while disconnected are not dropped
-      if (Array.isArray(p.moves)) {
-        const serverMoves = p.moves as ({ x: number; y: number } | null)[];
-        const localMoves = getMovesFromTree();
-        if (serverMoves.length !== localMoves.length) {
-          const boardSize =
-            typeof p.boardSize === "number" ? p.boardSize : gameStore.boardSize;
-          const handicap =
-            typeof p.handicap === "number" ? p.handicap : gameStore.handicap;
-          gameStore.setGameConfig({ boardSize, handicap });
-          gameStore.resetGame();
-          for (const move of serverMoves) {
-            if (move === null) {
-              gameStore.passTurn();
-            } else {
-              gameStore.placeStone(move.x, move.y);
-            }
-          }
-        }
-      }
-      // Sync undo flags and status from server on reconnect
+
+      const boardSize =
+        typeof p.boardSize === "number" ? p.boardSize : gameStore.boardSize;
+      const handicap =
+        typeof p.handicap === "number" ? p.handicap : gameStore.handicap;
+      const serverMoves = Array.isArray(p.moves)
+        ? (p.moves as ({ x: number; y: number } | null)[])
+        : null;
+      const status = typeof p.status === "string" ? p.status : undefined;
+      const winner = (p.winner as PlayerColor | "DRAW" | null) ?? null;
+      const resultText =
+        typeof p.resultText === "string" ? p.resultText : undefined;
+
+      // Sync roomInfo metadata
       const currentState = useOnlineStore.getState();
       if (currentState.roomInfo) {
         const updatedInfo = { ...currentState.roomInfo };
+        updatedInfo.boardSize = boardSize;
+        updatedInfo.handicap = handicap;
         if (typeof p.undoHostUsed === "boolean")
           updatedInfo.undoHostUsed = p.undoHostUsed;
         if (typeof p.undoGuestUsed === "boolean")
           updatedInfo.undoGuestUsed = p.undoGuestUsed;
-        if (typeof p.status === "string")
-          updatedInfo.status = p.status as RoomInfo["status"];
-        if (Array.isArray(p.moves))
-          updatedInfo.moves = p.moves as ({ x: number; y: number } | null)[];
+        if (status) updatedInfo.status = status as RoomInfo["status"];
+        if (serverMoves) updatedInfo.moves = serverMoves;
+        updatedInfo.winner = winner;
+        updatedInfo.resultText = resultText ?? updatedInfo.resultText;
         set({ roomInfo: updatedInfo });
+      }
+
+      // Restore finished game into review mode cleanly on refresh/reconnect
+      if (status === "finished" && serverMoves) {
+        const latestRoom = useOnlineStore.getState().roomInfo;
+        const reviewChat =
+          chatList.length > 0
+            ? {
+                chat: chatList,
+                hostNickname: latestRoom?.hostNickname,
+                hostCharacter: latestRoom?.hostCharacter,
+                guestNickname: latestRoom?.guestNickname ?? undefined,
+                guestCharacter: latestRoom?.guestCharacter ?? undefined,
+              }
+            : null;
+        gameStore.setGameConfig({ gameMode: "Online", boardSize, handicap });
+        gameStore.loadMatch(
+          [null, ...serverMoves],
+          undefined,
+          resultText,
+          boardSize,
+          handicap,
+          winner,
+          reviewChat,
+        );
+        break;
+      }
+
+      // Compare full move sequence (not just length) so any divergence/undo/rollback resyncs accurately
+      if (serverMoves) {
+        const localMoves = getMovesFromTree();
+        if (
+          !movesEqual(serverMoves, localMoves) ||
+          gameStore.boardSize !== boardSize ||
+          gameStore.handicap !== handicap
+        ) {
+          replayMovesIntoGameStore(serverMoves, boardSize, handicap);
+        }
       }
       break;
     }
 
     case "game_start": {
-      // Refresh room info
       const state = useOnlineStore.getState();
       if (state.roomId) {
         fetchRoomInfo(state.roomId, set);
@@ -457,11 +583,9 @@ function handleWsMessage(
       const y = p.y as number;
       const color = p.color as PlayerColor;
 
-      // Determine if this is the opponent's move
       const state = useOnlineStore.getState();
       const myColor = getMyColor(state);
       if (color !== myColor) {
-        // Opponent's move — apply to board and play sound
         gameStore.placeStone(x, y);
         const { soundEnabled, soundVolume } = gameStore;
         playStoneSound(soundEnabled, soundVolume);
@@ -479,10 +603,15 @@ function handleWsMessage(
         const { soundEnabled, soundVolume } = gameStore;
         playPassSound(soundEnabled, soundVolume);
 
-        // Notify that opponent passed (key-based for i18n in widget)
         set({ notification: "opponent_passed" });
         scheduleNotificationClear(3000);
       }
+      break;
+    }
+
+    case "scoring_started": {
+      set({ notification: "double_pass_review" });
+      gameStore.setIsScoring(true);
       break;
     }
 
@@ -492,14 +621,18 @@ function handleWsMessage(
 
       const state = useOnlineStore.getState();
       const myColor = getMyColor(state);
+      const serverWinner = (p.winner as PlayerColor | "DRAW" | null) ?? null;
 
-      // Update room info
       if (state.roomInfo) {
         set({
           roomInfo: {
             ...state.roomInfo,
             status: "finished",
-            winner: (p.winner as "BLACK" | "WHITE") || null,
+            winner: serverWinner,
+            resultText:
+              typeof p.resultText === "string"
+                ? p.resultText
+                : state.roomInfo.resultText,
           },
         });
       }
@@ -510,95 +643,47 @@ function handleWsMessage(
         gameStore.setWinner(winner);
         gameStore.setGameResultText(`${winner} wins (${resignedBy} resigned)`);
 
-        // Sound + notification
         const { soundEnabled, soundVolume } = gameStore;
         const isWinner = myColor === winner;
         if (isWinner) playWinSound(soundEnabled, soundVolume);
         else playLoseSound(soundEnabled, soundVolume);
         set({ notification: isWinner ? "resign_win" : "resign_lose" });
 
-        // Save + enter review mode
         autoSaveAndReview(myColor, winner);
       } else if (p.reason === "double_pass") {
-        // Need AI scoring to determine winner
-        set({ notification: "double_pass_review" });
-        gameStore.setIsScoring(true);
+        // Consume server-computed scoring result so both players do not duplicate KataGo scoring calls
+        const serverDeadStones = Array.isArray(p.deadStones)
+          ? (p.deadStones as { x: number; y: number }[])
+          : null;
+        const serverResultText =
+          typeof p.resultText === "string" ? p.resultText : null;
 
-        const moves = getMovesFromTree();
-        fetchAIScore(moves, gameStore.boardSize, gameStore.handicap)
-          .then((data) => {
-            const gs = useGameStore.getState();
-            const { soundEnabled, soundVolume } = gs;
+        gameStore.setIsScoring(false);
+        if (serverDeadStones) {
+          gameStore.setDeadStones(serverDeadStones);
+        }
 
-            if (data.deadStones) {
-              gs.setDeadStones(data.deadStones);
-            }
+        const { soundEnabled, soundVolume } = useGameStore.getState();
+        if (serverWinner === "DRAW") {
+          gameStore.setWinner("DRAW");
+          gameStore.setGameResultText(serverResultText || "Draw");
+          playWinSound(soundEnabled, soundVolume);
+          set({ notification: "draw" });
+        } else if (serverWinner === "BLACK" || serverWinner === "WHITE") {
+          gameStore.setWinner(serverWinner);
+          gameStore.setGameResultText(serverResultText || `${serverWinner}`);
+          const isWinner = myColor === serverWinner;
+          if (isWinner) playWinSound(soundEnabled, soundVolume);
+          else playLoseSound(soundEnabled, soundVolume);
+          set({ notification: isWinner ? "score_win" : "score_lose" });
+        } else {
+          gameStore.setGameResultText(
+            serverResultText || "Cannot calculate result",
+          );
+          set({ notification: "double_pass_review" });
+        }
 
-            let winnerColor: PlayerColor | "DRAW" | null = null;
-            let finalResultText: string | undefined = undefined;
-
-            if (data.score) {
-              if (data.score === "0" || data.score === "D+0") {
-                // Draw
-                winnerColor = "DRAW";
-                finalResultText = "Draw";
-                gs.setWinner("DRAW");
-                gs.setGameResultText(finalResultText);
-                playWinSound(soundEnabled, soundVolume);
-                set({ notification: "draw" });
-              } else {
-                winnerColor = data.score.startsWith("B") ? "BLACK" : "WHITE";
-                const diffMatch = data.score.match(/\+([0-9.]+)/);
-                const diff = diffMatch ? diffMatch[1] : "";
-                const winnerName = winnerColor === "BLACK" ? "Black" : "White";
-                finalResultText = `${winnerName} +${diff}`;
-
-                gs.setWinner(winnerColor);
-                gs.setGameResultText(finalResultText);
-
-                const isWinner = myColor === winnerColor;
-                if (isWinner) playWinSound(soundEnabled, soundVolume);
-                else playLoseSound(soundEnabled, soundVolume);
-                set({ notification: isWinner ? "score_win" : "score_lose" });
-              }
-            } else {
-              finalResultText = "Cannot calculate result";
-              gs.setGameResultText(finalResultText);
-            }
-
-            gs.setIsScoring(false);
-
-            // Save match with determined winner
-            const finalWinner = winnerColor === "DRAW" ? null : winnerColor;
-            const os = useOnlineStore.getState();
-            saveMatch({
-              mode: "Online",
-              aiDifficulty: null,
-              humanColor: myColor,
-              winner: finalWinner,
-              sgfData: JSON.stringify({
-                moves: [null, ...moves],
-                resultText: finalResultText,
-                resultWinner: finalWinner,
-                boardSize: gs.boardSize,
-                handicap: gs.handicap,
-                // Include chat and player info for review
-                chat: os.chatMessages,
-                hostNickname: os.roomInfo?.hostNickname,
-                hostCharacter: os.roomInfo?.hostCharacter,
-                guestNickname: os.roomInfo?.guestNickname,
-                guestCharacter: os.roomInfo?.guestCharacter,
-              }),
-            }).catch(() => {});
-
-            // Enter review mode
-            enterReviewMode(finalWinner as PlayerColor | undefined);
-          })
-          .catch(() => {
-            gameStore.setIsScoring(false);
-            gameStore.setGameResultText("Failed to calculate result");
-            enterReviewMode(undefined);
-          });
+        autoSaveAndReview(myColor, serverWinner, serverDeadStones);
       }
       break;
     }
@@ -633,22 +718,16 @@ function handleWsMessage(
 
     case "undo_accepted": {
       set({ pendingUndoRequest: null, notification: null });
-      // Reload the game state with new moves
       const p = msg.payload!;
       const moves = p.moves as ({ x: number; y: number } | null)[];
       const undoUsedBy = p.undoUsedBy as "host" | "guest" | undefined;
       const state = useOnlineStore.getState();
       if (state.roomInfo) {
-        gameStore.resetGame();
-        // Replay moves
-        for (const move of moves) {
-          if (move === null) {
-            gameStore.passTurn();
-          } else {
-            gameStore.placeStone(move.x, move.y);
-          }
-        }
-        // Update roomInfo with moves and undo flags
+        replayMovesIntoGameStore(
+          moves,
+          state.roomInfo.boardSize,
+          state.roomInfo.handicap,
+        );
         const updatedRoomInfo = { ...state.roomInfo, moves };
         if (undoUsedBy === "host") updatedRoomInfo.undoHostUsed = true;
         if (undoUsedBy === "guest") updatedRoomInfo.undoGuestUsed = true;
@@ -670,15 +749,11 @@ function handleWsMessage(
       const iSentLeave = closedBy === onlineState.myRole;
 
       if (iSentLeave) {
-        // I clicked leave — widget already handles navigation, just clean up
-        // (This is a redundant echo from server; widget does reset+navigate)
         break;
       }
 
-      // Opponent left
       const isPlaying = !gameStore.isReviewMode && !gameStore.isGameOver;
       if (isPlaying) {
-        // Game was in progress — opponent left = I win
         const myColor = getMyColor(onlineState);
         gameStore.resignGame();
         if (myColor) {
@@ -690,17 +765,14 @@ function handleWsMessage(
         set({ notification: "opponent_left_win" });
         autoSaveAndReview(myColor, myColor as PlayerColor | undefined);
       } else {
-        // Already in review mode — just notify
         set({ notification: "opponent_left" });
       }
 
-      // Disconnect WS (no longer needed)
       onlineState.disconnectWs();
       break;
     }
 
     case "opponent_disconnected":
-      // ignore temp disconnects for now
       break;
 
     case "opponent_reconnected":
@@ -708,7 +780,17 @@ function handleWsMessage(
       break;
 
     case "error": {
-      console.error("Online WS error:", msg.payload?.message);
+      const errorMsg =
+        typeof msg.payload?.message === "string"
+          ? msg.payload.message
+          : "Online error";
+      console.error("Online WS error:", errorMsg);
+      useToastStore.getState().showToast(errorMsg, "error");
+      // Resync local board from server so rejected optimistic moves/passes roll back cleanly
+      const currentRoomId = useOnlineStore.getState().roomId;
+      if (currentRoomId && !gameStore.isReviewMode) {
+        void resyncRoomFromServer(currentRoomId, set);
+      }
       break;
     }
   }

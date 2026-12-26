@@ -3,6 +3,17 @@
   "confirm": "Confirm",
   "ok": "Confirm",
   "cancel": "Cancel",
+  "close": "Close",
+  "delete": "Delete",
+  "loading": "Loading...",
+  "loadMatchFailed": "Failed to load match data.",
+  "scoringNotReady": "Game is not finished yet",
+  "winRateTimeline": "Win rate timeline graph",
+  "reviewTimeline": "Review timeline",
+  "goBoard": "{{size}}×{{size}} Go board",
+  "boardCellEmpty": "empty",
+  "deadStonesIdentified": "{{count}} dead stones identified on board",
+  "aiMoveFailed": "AI move failed. Try restarting the engine.",
   "aiPassed": "AI passed its turn.",
   "aiResignedMsg": "AI resigned. You win!",
   "congrats": "Congratulations!",
@@ -111,7 +122,7 @@
     "saveSettings": "Save Settings",
     "saved": "Settings saved.",
     "fieldsRequired": "All fields are required.",
-    "passwordMinLength": "Password must be at least 4 characters.",
+    "passwordMinLength": "Password must be at least 8 characters.",
     "passwordMismatch": "Passwords do not match.",
     "passwordChanged": "Password changed successfully.",
     "aiPerformanceTitle": "AI Engine Performance Tuning",
@@ -166,6 +177,7 @@
     "farewellMessage": "Thanks for playing Go with us.\nHave a great day!",
     "chatHistory": "Chat History",
     "noChat": "No chat messages.",
-    "loadMoreChat": "Load older messages"
+    "loadMoreChat": "Load older messages",
+    "notConnected": "Not connected to the server."
   }
 }

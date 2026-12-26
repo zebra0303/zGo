@@ -3,6 +3,17 @@
   "confirm": "확인",
   "ok": "확인",
   "cancel": "취소",
+  "close": "닫기",
+  "delete": "삭제",
+  "loading": "불러오는 중...",
+  "loadMatchFailed": "기보 데이터를 불러오는데 실패했습니다.",
+  "scoringNotReady": "대국이 아직 종료되지 않았습니다",
+  "winRateTimeline": "승률 타임라인 그래프",
+  "reviewTimeline": "복기 타임라인",
+  "goBoard": "{{size}}×{{size}} 바둑판",
+  "boardCellEmpty": "빈 자리",
+  "deadStonesIdentified": "판 위에 {{count}}개의 사석이 식별되었습니다",
+  "aiMoveFailed": "AI 착수 요청에 실패했습니다. 엔진을 재실행해 보세요.",
   "aiPassed": "AI가 한 수 쉬었습니다.",
   "aiResignedMsg": "AI가 기권했습니다. 당신의 승리입니다!",
   "congrats": "축하합니다!",
@@ -111,7 +122,7 @@
     "saveSettings": "설정 저장",
     "saved": "저장되었습니다.",
     "fieldsRequired": "모든 필드를 입력해주세요.",
-    "passwordMinLength": "비밀번호는 4자 이상이어야 합니다.",
+    "passwordMinLength": "비밀번호는 8자 이상이어야 합니다.",
     "passwordMismatch": "새 비밀번호가 일치하지 않습니다.",
     "passwordChanged": "비밀번호가 변경되었습니다.",
     "aiPerformanceTitle": "AI 엔진 성능 튜닝",
@@ -166,6 +177,7 @@
     "farewellMessage": "함께 바둑을 둬주셔서 감사합니다.\n좋은 하루 보내세요!",
     "chatHistory": "나눈 대화",
     "noChat": "대화 내역이 없습니다.",
-    "loadMoreChat": "이전 메시지 더 보기"
+    "loadMoreChat": "이전 메시지 더 보기",
+    "notConnected": "서버에 연결되어 있지 않습니다."
   }
 }

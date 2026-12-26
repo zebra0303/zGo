@@ -112,7 +112,8 @@ const OnlineSidebarWidget = () => {
   });
 
   const handlePass = useCallback(() => {
-    sendPass();
+    // Gate optimistic pass on active WebSocket connection
+    if (!sendPass()) return;
     passTurn();
     playPassSound(soundEnabled, soundVolume);
   }, [sendPass, passTurn, soundEnabled, soundVolume]);
@@ -171,7 +172,7 @@ const OnlineSidebarWidget = () => {
     });
   }, [t, sendLeave]);
 
-  // Fetch dead stones when at end of branch in review mode
+  // Fetch dead stones when at end of branch in review mode (skip if already computed by server)
   const scoringNodeRef = useRef<string | null>(null);
   useEffect(() => {
     if (!isReviewMode) {
@@ -186,6 +187,9 @@ const OnlineSidebarWidget = () => {
     }
     if (scoringNodeRef.current === currentNode.id) return;
     scoringNodeRef.current = currentNode.id;
+
+    // Avoid duplicate /api/ai/score when server double-pass already populated deadStones
+    if (useGameStore.getState().deadStones !== null) return;
 
     const abortController = new AbortController();
     const path = getPathToNode(gameTree, currentNode.id) || [currentNode];
@@ -388,14 +392,18 @@ const OnlineSidebarWidget = () => {
       <div className="space-y-2 mb-3 shrink-0">
         <div>
           <div className="flex justify-between text-[10px]">
-            <span className="text-gray-600 dark:text-gray-400">
+            <label
+              htmlFor="online-board-scale"
+              className="text-gray-600 dark:text-gray-400"
+            >
               {t("boardZoom")}
-            </span>
+            </label>
             <span className="font-bold text-accent">
               {Math.round(boardScale * 100)}%
             </span>
           </div>
           <input
+            id="online-board-scale"
             type="range"
             min="0.5"
             max="1.5"
@@ -422,6 +430,7 @@ const OnlineSidebarWidget = () => {
               onChange={(e) =>
                 setGameConfig({ soundVolume: parseFloat(e.target.value) })
               }
+              aria-label={t("volume")}
               className="flex-1 accent-[var(--primary)] h-1"
             />
           )}
@@ -437,11 +446,15 @@ const OnlineSidebarWidget = () => {
 
         {/* Language Selection */}
         <div className="flex items-center justify-between gap-2">
-          <span className="text-[10px] text-gray-600 dark:text-gray-400 shrink-0">
-            Language
-          </span>
+          <label
+            htmlFor="online-language"
+            className="text-[10px] text-gray-600 dark:text-gray-400 shrink-0"
+          >
+            {t("language")}
+          </label>
           <div className="w-20 shrink-0">
             <Select
+              id="online-language"
               value={language}
               onChange={(e) => {
                 const lang = e.target.value as "ko" | "en";
@@ -456,8 +469,8 @@ const OnlineSidebarWidget = () => {
           </div>
         </div>
 
-        {/* Teacher mode toggle — only in review mode */}
-        {isReviewMode && (
+        {/* Teacher mode toggle — admin/host only in review mode (endpoint requires requireAdmin) */}
+        {isReviewMode && myRole === "host" && (
           <div className="flex items-center justify-between gap-2">
             <span className="text-[10px] text-gray-600 dark:text-gray-400 shrink-0">
               {t("teacherMode")}
@@ -486,16 +499,18 @@ const OnlineSidebarWidget = () => {
         <div className="flex gap-2 shrink-0 mb-2">
           <button
             onClick={handlePass}
-            disabled={!isMyTurn}
+            disabled={!isMyTurn || connectionStatus !== "connected"}
             className="flex-1 py-2 bg-gray-50 dark:bg-gray-700 hover:bg-gray-100 dark:hover:bg-gray-600 text-gray-700 dark:text-gray-200 font-bold rounded-lg text-[10px] border border-gray-300 dark:border-gray-600 uppercase tracking-tighter disabled:opacity-40"
           >
             {t("pass")}
           </button>
           <button
             onClick={handleResign}
-            disabled={currentNode.moveIndex < 1}
+            disabled={
+              currentNode.moveIndex < 1 || connectionStatus !== "connected"
+            }
             className={`flex-1 py-2 font-bold rounded-lg text-[10px] border uppercase tracking-tighter ${
-              currentNode.moveIndex < 1
+              currentNode.moveIndex < 1 || connectionStatus !== "connected"
                 ? "bg-gray-100 dark:bg-gray-700 text-gray-300 dark:text-gray-500 border-gray-200 dark:border-gray-600 cursor-not-allowed"
                 : "bg-red-50 dark:bg-red-900/20 hover:bg-red-100 dark:hover:bg-red-900/40 text-red-600 dark:text-red-400 border-red-200 dark:border-red-800"
             }`}
@@ -507,14 +522,16 @@ const OnlineSidebarWidget = () => {
             disabled={
               !!undoUsed ||
               !isMyTurn ||
+              connectionStatus !== "connected" ||
               pendingUndoRequest !== null ||
-              currentNode.moveIndex < 1
+              currentNode.moveIndex < 2
             }
             className={`flex-1 py-2 font-bold rounded-lg text-[10px] border uppercase tracking-tighter ${
               undoUsed ||
               !isMyTurn ||
+              connectionStatus !== "connected" ||
               pendingUndoRequest !== null ||
-              currentNode.moveIndex < 1
+              currentNode.moveIndex < 2
                 ? "bg-gray-100 dark:bg-gray-700 text-gray-300 dark:text-gray-500 border-gray-200 dark:border-gray-600 cursor-not-allowed"
                 : "bg-amber-50 dark:bg-amber-900/20 hover:bg-amber-100 dark:hover:bg-amber-900/40 text-amber-700 dark:text-amber-400 border-amber-300 dark:border-amber-700"
             }`}

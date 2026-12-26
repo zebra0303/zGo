@@ -1,4 +1,5 @@
 // Shared Go game logic (copied from client for server-side move validation)
+import { getHandicapStones } from "../katago/coords";
 
 export type PlayerColor = "BLACK" | "WHITE";
 export type PointState = PlayerColor | null;
@@ -141,7 +142,23 @@ export const createEmptyBoard = (size: number): BoardState =>
   Array.from({ length: size }, () => Array(size).fill(null));
 
 /**
+ * Validate handicap against Go rules: 0 or 2..9 on board sizes >= 9.
+ * Rejects handicap=1 and any handicap on boards smaller than 9x9 to prevent turn/stone desync.
+ */
+export const isValidHandicap = (
+  boardSize: number,
+  handicap: number,
+): boolean => {
+  if (!Number.isInteger(boardSize) || !Number.isInteger(handicap)) {
+    return false;
+  }
+  if (handicap === 0) return true;
+  return boardSize >= 9 && handicap >= 2 && handicap <= 9;
+};
+
+/**
  * Rebuilds board state from a list of moves.
+ * Places initial black handicap stones before replaying moves so server validation matches the client board.
  * Returns the current board, previous board (for ko check), and captured counts.
  */
 export const replayMoves = (
@@ -156,6 +173,18 @@ export const replayMoves = (
   capturedByWhite: number;
 } => {
   let board = createEmptyBoard(boardSize);
+  const effectiveHandicap =
+    boardSize >= 9 && handicap >= 2 ? Math.min(handicap, 9) : 0;
+
+  // Place initial black handicap stones before replaying any moves
+  if (effectiveHandicap > 0) {
+    for (const stone of getHandicapStones(boardSize, effectiveHandicap)) {
+      if (board[stone.y] && board[stone.y][stone.x] === null) {
+        board[stone.y][stone.x] = "BLACK";
+      }
+    }
+  }
+
   let previousBoard: BoardState | null = null;
   let capturedByBlack = 0;
   let capturedByWhite = 0;
@@ -163,7 +192,7 @@ export const replayMoves = (
   for (let i = 0; i < moves.length; i++) {
     const move = moves[i];
     const color: PlayerColor =
-      handicap > 0
+      effectiveHandicap > 0
         ? i % 2 === 0
           ? "WHITE"
           : "BLACK"
@@ -187,7 +216,7 @@ export const replayMoves = (
   }
 
   const nextColor: PlayerColor =
-    handicap > 0
+    effectiveHandicap > 0
       ? moves.length % 2 === 0
         ? "WHITE"
         : "BLACK"

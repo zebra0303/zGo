@@ -83,14 +83,46 @@ export const getNode = (root: HistoryNode, id: string): HistoryNode | null => {
   return null;
 };
 
+/**
+ * Return the live path from `root` to the node matching `id` in O(N) time.
+ * Locates the target node once, walks `.parent` pointers to collect ancestor IDs
+ * without O(N^2) recursive array spreads, then resolves live node references from `root`
+ * so Immer-cloned snapshots never expose stale `.parent` object references.
+ */
 export const getPathToNode = (
   root: HistoryNode,
   id: string,
 ): HistoryNode[] | null => {
-  if (root.id === id) return [root];
-  for (const child of root.children) {
-    const path = getPathToNode(child, id);
-    if (path) return [root, ...path];
+  const target = getNode(root, id);
+  if (!target) return null;
+  if (target === root) return [root];
+
+  const ancestorIds: string[] = [];
+  const visited = new Set<string>();
+  let curr: HistoryNode | null = target;
+
+  while (curr && !visited.has(curr.id)) {
+    visited.add(curr.id);
+    ancestorIds.push(curr.id);
+    if (curr.id === root.id) break;
+    curr = curr.parent;
   }
-  return null;
+
+  if (ancestorIds[ancestorIds.length - 1] !== root.id) {
+    return null;
+  }
+
+  ancestorIds.reverse();
+
+  // Resolve live nodes along the current tree root using the collected ID chain
+  const livePath: HistoryNode[] = [root];
+  let liveNode: HistoryNode = root;
+  for (let i = 1; i < ancestorIds.length; i++) {
+    const next = liveNode.children.find((child) => child.id === ancestorIds[i]);
+    if (!next) return null;
+    livePath.push(next);
+    liveNode = next;
+  }
+
+  return livePath;
 };
